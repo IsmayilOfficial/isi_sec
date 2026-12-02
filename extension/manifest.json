@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "исиSec — Защита в вебе",
+  "version": "1.0.0",
+  "description": "Локальная блокировка фишинговых и вредоносных сайтов без передачи истории посещений.",
+  "permissions": [
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "isisec_phishing_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "исиSec — Защита в вебе"
+  }
+}

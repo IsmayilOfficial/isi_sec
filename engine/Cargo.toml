@@ -1,0 +1,26 @@
+[package]
+name = "isisec_engine"
+version = "1.0.0"
+edition = "2021"
+description = "Нативное многопоточное ядро обнаружения угроз для исиSec (SHA-256, YARA, эвристика, облачная проверка хешей)"
+license = "Apache-2.0"
+
+[lib]
+name = "isisec_engine"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+aho-corasick = "1.1"
+goblin = "0.9"
+memmap2 = "0.9"
+rayon = "1.10"
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.33"
+thiserror = "2.0"
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.14"

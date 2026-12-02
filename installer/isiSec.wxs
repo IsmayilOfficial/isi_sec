@@ -1,0 +1,59 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="исиSec — Антивирусная защита"
+    Manufacturer="исиSec Security"
+    Version="1.0.0.0"
+    UpgradeCode="8A64E7C1-4B2C-4F55-9A1D-9D2B4E801001"
+    Language="1049">
+    <MajorUpgrade DowngradeErrorMessage="Более новая версия исиSec уже установлена." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="isiSec">
+        <Component Id="ServiceBinary" Guid="A91B7302-1122-4C33-8A44-112233445566">
+          <File Id="isiSecServiceExe" Source="target\release\isisec_service.exe" KeyPath="yes" />
+          <ServiceInstall
+            Id="InstallisiSecService"
+            Name="isiSecService"
+            DisplayName="Служба защиты исиSec"
+            Description="Системная служба сканирования, поведенческой защиты и карантина исиSec."
+            Type="ownProcess"
+            Start="auto"
+            Account="LocalSystem"
+            ErrorControl="normal" />
+          <ServiceControl
+            Id="StartisiSecService"
+            Name="isiSecService"
+            Start="install"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
+        </Component>
+
+        <Component Id="DesktopAppFiles" Guid="B91B7302-1122-4C33-8A44-778899AABBCC">
+          <File Id="isiSecUiExe" Source="app\dist-win\isiSec.exe" KeyPath="yes" />
+          <!-- Интеграция в контекстное меню Проводника Windows для файлов и папок -->
+          <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\isiSecScan">
+            <RegistryValue Type="string" Value="Проверить с помощью исиSec" />
+            <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]isiSec.exe,0" />
+            <RegistryKey Key="command">
+              <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]isiSec.exe&quot; --scan-path &quot;%1&quot;" />
+            </RegistryKey>
+          </RegistryKey>
+          <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\isiSecScan">
+            <RegistryValue Type="string" Value="Проверить папку с помощью исиSec" />
+            <RegistryValue Name="Icon" Type="string" Value="[INSTALLFOLDER]isiSec.exe,0" />
+            <RegistryKey Key="command">
+              <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]isiSec.exe&quot; --scan-path &quot;%1&quot;" />
+            </RegistryKey>
+          </RegistryKey>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="исиSec Core" Level="1">
+      <ComponentRef Id="ServiceBinary" />
+      <ComponentRef Id="DesktopAppFiles" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,6 @@
+{
+  "name": "исиSec",
+  "description": "Десктопный антивирус для Windows 10/11 на Electron, TypeScript и Rust с 4-слойным сканером, защитой от шифровальщиков и карантином.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,35 @@
+[package]
+name = "isisec_service"
+version = "1.0.0"
+edition = "2021"
+description = "Системная служба защиты исиSec (NT AUTHORITY\\SYSTEM) с Named Pipe IPC, SQLite, карантином и поведенческим откатом"
+license = "Apache-2.0"
+
+[dependencies]
+isisec_engine = { path = "../engine" }
+aes-gcm = "0.10"
+ed25519-dalek = "2.1"
+notify = "7.0"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.32"
+tokio = { version = "1.41", features = ["full"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_Services",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-service = "0.7"
