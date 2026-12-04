@@ -1,8 +1,10 @@
-import { ArrowRight, BookOpen } from 'lucide-react';
+import { ArrowRight, BookOpen, GraduationCap } from 'lucide-react';
 import type { NavSection } from '../types/antivirus';
 
 interface KnowledgeCenterWidgetProps {
   onNavigate: (section: NavSection) => void;
+  onStartTour?: () => void;
+  isTourActive?: boolean;
   className?: string;
 }
 
@@ -45,6 +47,8 @@ const FAQ_ITEMS: KnowledgeFaqItem[] = [
 
 export function KnowledgeCenterWidget({
   onNavigate,
+  onStartTour,
+  isTourActive = false,
   className = '',
 }: KnowledgeCenterWidgetProps) {
   return (
@@ -52,7 +56,7 @@ export function KnowledgeCenterWidget({
       aria-labelledby="knowledge-center-heading"
       className={`rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-5 space-y-4 ${className}`}
     >
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-2">
           <BookOpen className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
           <h3
@@ -66,14 +70,28 @@ export function KnowledgeCenterWidget({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('settings')}
-          className="text-xs font-medium text-[#0067C0] dark:text-[#4CC2FF] hover:underline flex items-center gap-1 whitespace-nowrap shrink-0 self-start sm:self-auto"
-        >
-          <span>Все параметры защиты</span>
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex flex-wrap items-center gap-3 shrink-0 self-start sm:self-auto">
+          {onStartTour && (
+            <button
+              type="button"
+              onClick={onStartTour}
+              aria-pressed={isTourActive}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#0067C0] hover:bg-[#005BA8] dark:bg-[#0078D4] text-white flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <GraduationCap className="w-3.5 h-3.5 shrink-0" />
+              <span>{isTourActive ? 'Обучение активно' : 'Начать обучение'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="text-xs font-medium text-[#0067C0] dark:text-[#4CC2FF] hover:underline flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            <span>Все параметры защиты</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-5 md:gap-0 divide-y md:divide-y-0 md:divide-x divide-slate-200/80 dark:divide-slate-800">

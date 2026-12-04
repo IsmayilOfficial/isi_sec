@@ -15,6 +15,7 @@ import {
   DEFAULT_THEME_SCHEDULE,
   INITIAL_BEHAVIORAL_EVENTS,
   INITIAL_EXCLUSIONS,
+  INITIAL_FIREWALL_RULES,
   INITIAL_PROTECTED_FOLDERS,
   INITIAL_QUARANTINE,
   INITIAL_QUARANTINE_LOGS,
@@ -46,12 +47,15 @@ import type {
   CloudHashCheckResult,
   ExclusionEntry,
   FileScanResult,
+  FirewallAppRule,
   NavSection,
   ProtectedFolder,
   QuarantineItem,
   QuarantineLogEntry,
   ScanHistoryEntry,
+  SmartThresholdAlertPayload,
   SystemLogEvent,
+  TrayNotificationToast,
   TrustedApp,
   TrustedPkiCertificate,
   WebBlockedDomain,
@@ -170,6 +174,14 @@ export default function App() {
       return INITIAL_TRUSTED_CERTIFICATES;
     }
   });
+  const [firewallRules, setFirewallRules] = useState<FirewallAppRule[]>(() => {
+    try {
+      const saved = localStorage.getItem('isisec_firewall_rules');
+      return saved ? JSON.parse(saved) : INITIAL_FIREWALL_RULES;
+    } catch {
+      return INITIAL_FIREWALL_RULES;
+    }
+  });
 
   const pushSystemEvent = (entry: Omit<SystemLogEvent, 'id' | 'timestamp'>) => {
     const newEvent: SystemLogEvent = {
@@ -194,6 +206,8 @@ export default function App() {
   const [isCheckingQuarantineRetention, setIsCheckingQuarantineRetention] = useState(false);
   const [focusedQuarantineId, setFocusedQuarantineId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [trayToast, setTrayToast] = useState<TrayNotificationToast | null>(null);
+  const trayToastTimerRef = useRef<number | null>(null);
   const [isMinimizedToTray, setIsMinimizedToTray] = useState(false);
   const [trayMenuOpen, setTrayMenuOpen] = useState(false);
 
@@ -244,6 +258,7 @@ export default function App() {
       behavioralMonitor: settings.behavioralMonitor,
       ransomwareFolderShield: settings.ransomwareFolderShield,
       gamingDndMode: settings.gamingDndMode,
+      trayNotificationsEnabled: settings.trayNotificationsEnabled,
       quarantineCount: quarantineItems.length,
       dbVersion,
       minimizeToTray: settings.minimizeToTray,
@@ -270,6 +285,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('isisec_trusted_certs', JSON.stringify(trustedCertificates));
   }, [trustedCertificates]);
+
+  useEffect(() => {
+    localStorage.setItem('isisec_firewall_rules', JSON.stringify(firewallRules));
+  }, [firewallRules]);
 
   useEffect(() => {
     const bridge = (window as unknown as {
@@ -358,13 +377,54 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [settings.scanSchedule, settings.gamingDndMode]);
 
+  const dispatchTrayNotification = (title: string, message: string, critical: boolean) => {
+    if (!settings.trayNotificationsEnabled) return;
+    const bridge = (window as unknown as {
+      isiSecBridge?: {
+        showTrayNotification?: (payload: {
+          title: string;
+          body: string;
+          critical: boolean;
+        }) => Promise<unknown>;
+      };
+    }).isiSecBridge;
+    void bridge?.showTrayNotification?.({ title, body: message, critical });
+
+    const toastId = `tray-${Date.now()}`;
+    setTrayToast({
+      id: toastId,
+      title,
+      message,
+      severity: critical ? 'critical' : 'info',
+      timestamp: new Date().toLocaleTimeString('ru-RU', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }),
+    });
+    if (trayToastTimerRef.current !== null) {
+      window.clearTimeout(trayToastTimerRef.current);
+    }
+    trayToastTimerRef.current = window.setTimeout(() => {
+      setTrayToast((current) => (current?.id === toastId ? null : current));
+    }, 5500);
+  };
+
   const notifyUser = (message: string, critical = false) => {
-    if (!settings.notificationsEnabled && !critical) return;
-    if (settings.gamingDndMode && !critical) return;
+    if (critical && !settings.criticalAlertsEnabled) return;
+    if (!critical && !settings.notificationsEnabled) return;
+    if (settings.gamingDndMode && !(critical && settings.criticalAlertsBypassDnd)) return;
+
     setNotice(message);
     window.setTimeout(() => {
       setNotice((current) => (current === message ? null : current));
     }, 4500);
+
+    dispatchTrayNotification(
+      critical ? 'Критическое оповещение исиSec' : 'Уведомление исиSec',
+      message,
+      critical,
+    );
   };
 
   const handleToggleSetting = (key: keyof AppSettings) => {
@@ -556,6 +616,7 @@ export default function App() {
       outcome: 'Изолировано',
       targetSection: 'quarantine',
     });
+    void playAlertSound('threat', settings);
     notifyUser(`Файл «${result.fileName}» изолирован в карантин.`, true);
   };
 
@@ -739,6 +800,81 @@ export default function App() {
     return { blocked: false };
   };
 
+  const handleToggleFirewallRule = (id: string) => {
+    const target = firewallRules.find((r) => r.id === id);
+    if (!target) return;
+    const nextBlocked = !target.blockInbound;
+    setFirewallRules((prev) =>
+      prev.map((rule) =>
+        rule.id === id
+          ? {
+              ...rule,
+              blockInbound: nextBlocked,
+              lastActivity: nextBlocked ? formatNow() : 'Активно сейчас',
+            }
+          : rule,
+      ),
+    );
+    const bridge = (window as unknown as {
+      isiSecBridge?: {
+        setFirewallRule?: (processName: string, blockInbound: boolean) => Promise<void>;
+      };
+    }).isiSecBridge;
+    void bridge?.setFirewallRule?.(target.processName, nextBlocked);
+    pushSystemEvent({
+      category: 'service',
+      severity: nextBlocked ? 'info' : 'warning',
+      title: `Сетевой экран: входящие соединения для ${target.appName} ${
+        nextBlocked ? 'заблокированы' : 'разрешены'
+      }`,
+      target: target.exePath,
+      processName: target.processName,
+      outcome: nextBlocked ? 'Заблокировано' : 'Разрешено',
+      targetSection: 'settings',
+    });
+    notifyUser(
+      `Сетевой экран: входящие для «${target.appName}» ${
+        nextBlocked ? 'заблокированы' : 'разрешены'
+      }.`,
+    );
+  };
+
+  const handleAddFirewallRule = (appName: string, exePath: string, portProtocol: string) => {
+    const segments = exePath.split(/[/\\]/).filter(Boolean);
+    const processName = segments[segments.length - 1] || 'app.exe';
+    const newRule: FirewallAppRule = {
+      id: `fw-${Date.now()}`,
+      appName,
+      exePath,
+      processName,
+      portProtocol,
+      activeInboundConnections: 1,
+      rxBytesPerSec: 12_400,
+      blockInbound: true,
+      lastActivity: formatNow(),
+      custom: true,
+    };
+    setFirewallRules((prev) => [newRule, ...prev]);
+    pushSystemEvent({
+      category: 'service',
+      severity: 'info',
+      title: `Сетевой экран: добавлена блокировка входящих для ${appName}`,
+      target: exePath,
+      processName,
+      outcome: 'Заблокировано',
+      targetSection: 'settings',
+    });
+    notifyUser(`Добавлено правило сетевого экрана: входящие для «${appName}» заблокированы.`);
+  };
+
+  const handleRemoveFirewallRule = (id: string) => {
+    const target = firewallRules.find((r) => r.id === id);
+    setFirewallRules((prev) => prev.filter((r) => r.id !== id));
+    if (target) {
+      notifyUser(`Правило сетевого экрана для «${target.appName}» удалено.`);
+    }
+  };
+
   const handleMinimizeToTray = () => {
     const bridge = (window as unknown as {
       isiSecBridge?: { minimizeToTray?: () => Promise<boolean> };
@@ -884,6 +1020,25 @@ export default function App() {
     );
   };
 
+  const handleSmartThresholdAlert = (alert: SmartThresholdAlertPayload) => {
+    const attrPreview = alert.violatedAttributes
+      .map((a) => `${a.id}: ${a.rawValue} (норма ${a.thresholdLabel})`)
+      .join(', ');
+    pushSystemEvent({
+      category: 'service',
+      severity: 'critical',
+      title: alert.isSimulatedTest
+        ? `Тест контроля S.M.A.R.T.: превышен критический порог (${attrPreview})`
+        : `Риск выхода накопителя из строя: превышен критический порог S.M.A.R.T. (${attrPreview})`,
+      target: `${alert.driveModel} (${alert.mountLabel})`,
+      processName: 'isiSecSmartMonitor.sys',
+      outcome: 'Превышен порог',
+      targetSection: 'overview',
+    });
+    void playAlertSound('threat', settings);
+    notifyUser(alert.summary, true);
+  };
+
   if (isMinimizedToTray) {
     return (
       <SystemTrayOverlay
@@ -892,6 +1047,8 @@ export default function App() {
         settings={settings}
         dbVersion={dbVersion}
         quarantineCount={quarantineItems.length}
+        trayNotification={trayToast}
+        onDismissTrayNotification={() => setTrayToast(null)}
         onRestoreWindow={() => {
           setIsMinimizedToTray(false);
           setTrayMenuOpen(false);
@@ -916,6 +1073,8 @@ export default function App() {
         settings={settings}
         dbVersion={dbVersion}
         quarantineCount={quarantineItems.length}
+        trayNotification={trayToast}
+        onDismissTrayNotification={() => setTrayToast(null)}
         onRestoreWindow={() => setTrayMenuOpen(false)}
         onToggleTrayMenu={() => setTrayMenuOpen((v) => !v)}
         onCloseTrayMenu={() => setTrayMenuOpen(false)}
@@ -1069,6 +1228,7 @@ export default function App() {
                 setFocusedQuarantineId(itemId ?? null);
                 setActiveSection('quarantine');
               }}
+              onSmartThresholdAlert={handleSmartThresholdAlert}
             />
           )}
 
@@ -1262,6 +1422,24 @@ export default function App() {
                   notifyUser(`Сертификат «${target.subjectCn}» удалён из доверенных.`);
                 }
               }}
+              webBlockedCount={webLogs.length}
+              firewallRules={firewallRules}
+              onToggleFirewallRule={handleToggleFirewallRule}
+              onAddFirewallRule={handleAddFirewallRule}
+              onRemoveFirewallRule={handleRemoveFirewallRule}
+              onTestInfoNotification={() =>
+                notifyUser(
+                  `Тестовое информационное сообщение: базы ${dbVersion} актуальны, защита работает в штатном режиме.`,
+                  false,
+                )
+              }
+              onTestTrayNotification={() =>
+                dispatchTrayNotification(
+                  'исиSec · Системный трей',
+                  'Демонстрационное уведомление в области уведомлений Windows работает корректно.',
+                  false,
+                )
+              }
             />
           )}
 

@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld('isiSecBridge', {
   cloudCheckHash: (sha256: string) =>
     ipcRenderer.invoke('isisec:cloud-hash-check', sha256),
   getResourceMetrics: () => ipcRenderer.invoke('isisec:get-resource-metrics'),
+  getDiskSmartHealth: () => ipcRenderer.invoke('isisec:get-disk-smart-health'),
   playSoundAlert: (kind: 'threat' | 'scan_complete' | 'test', wavPath?: string) =>
     ipcRenderer.invoke('isisec:play-sound-alert', { kind, wavPath }),
   setAutoUpdate: (enabled: boolean) => ipcRenderer.invoke('isisec:set-auto-update', enabled),

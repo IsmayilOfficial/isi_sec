@@ -11,12 +11,12 @@ import {
   Sun,
   Trash2,
   Upload,
-  Volume2,
 } from 'lucide-react';
 import type {
   AppSettings,
   AppTheme,
   ExclusionEntry,
+  FirewallAppRule,
   SensitivityLevel,
   ThemeScheduleConfig,
   TrustedPkiCertificate,
@@ -27,7 +27,8 @@ import {
   parseCertificateFromPemText,
 } from '../utils/pkiCertificates';
 import { getNextThemeTransitionLabel, resolveThemeForTime } from '../utils/scheduleUtils';
-import { playAlertSound } from '../utils/soundAlerts';
+import { FirewallSettingsSection } from './FirewallSettingsSection';
+import { NotificationSettingsSection } from './NotificationSettingsSection';
 import { ScanScheduler } from './ScanScheduler';
 
 interface SettingsViewProps {
@@ -52,6 +53,13 @@ interface SettingsViewProps {
   onAddTrustedCertificate: (cert: TrustedPkiCertificate) => void;
   onToggleTrustedCertificate: (id: string) => void;
   onRemoveTrustedCertificate: (id: string) => void;
+  webBlockedCount?: number;
+  firewallRules?: FirewallAppRule[];
+  onToggleFirewallRule?: (id: string) => void;
+  onAddFirewallRule?: (appName: string, exePath: string, portProtocol: string) => void;
+  onRemoveFirewallRule?: (id: string) => void;
+  onTestInfoNotification?: () => void;
+  onTestTrayNotification?: () => void;
 }
 
 const THEME_SCHEDULE_PRESETS: { label: string; schedule: ThemeScheduleConfig }[] = [
@@ -82,11 +90,17 @@ export function SettingsView({
   onAddTrustedCertificate,
   onToggleTrustedCertificate,
   onRemoveTrustedCertificate,
+  webBlockedCount = 0,
+  firewallRules = [],
+  onToggleFirewallRule = () => {},
+  onAddFirewallRule = () => {},
+  onRemoveFirewallRule = () => {},
+  onTestInfoNotification,
+  onTestTrayNotification,
 }: SettingsViewProps) {
   const [exclKind, setExclKind] = useState<ExclusionEntry['kind']>('Путь');
   const [exclValue, setExclValue] = useState('');
   const [integrityCheckedAt, setIntegrityCheckedAt] = useState<string | null>(null);
-  const [soundTestStatus, setSoundTestStatus] = useState<string | null>(null);
   const [exportedFileStatus, setExportedFileStatus] = useState<{
     fileName: string;
     time: string;
@@ -140,6 +154,7 @@ export function SettingsView({
       settings,
       exclusions,
       trustedCertificates,
+      firewallRules,
     };
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -172,7 +187,7 @@ export function SettingsView({
             Перенос и резервная копия конфигурации
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            Сохраняет параметры защиты, расписание, исключения ({exclusions.length}) и сертификаты PKI ({trustedCertificates.length}) в JSON-файл для импорта на другом устройстве.
+            Сохраняет параметры защиты, расписание, правила сетевого экрана ({firewallRules.length}), исключения ({exclusions.length}) и сертификаты PKI ({trustedCertificates.length}) в JSON-файл для импорта на другом устройстве.
           </p>
         </div>
 
@@ -405,6 +420,22 @@ export function SettingsView({
         )}
       </section>
 
+      <FirewallSettingsSection
+        settings={settings}
+        webBlockedCount={webBlockedCount}
+        firewallRules={firewallRules}
+        onToggleFirewallRule={onToggleFirewallRule}
+        onAddFirewallRule={onAddFirewallRule}
+        onRemoveFirewallRule={onRemoveFirewallRule}
+      />
+
+      <NotificationSettingsSection
+        settings={settings}
+        onUpdateSettings={onUpdateSettings}
+        onTestInfoNotification={onTestInfoNotification}
+        onTestTrayNotification={onTestTrayNotification}
+      />
+
       <section className="rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-6 space-y-5">
         <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
           Чувствительность и игровой режим
@@ -441,14 +472,14 @@ export function SettingsView({
           </p>
         </div>
 
-        <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800">
           <label className="flex items-start justify-between gap-4 cursor-pointer">
             <div>
               <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
                 Режим «Не беспокоить» для игр
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Откладывает плановые проверки и скрывает всплывающие уведомления в полноэкранном режиме.
+                Откладывает плановые проверки, приглушает обычные уведомления и звуковые сигналы в полноэкранном режиме (настроить исключения для критических угроз можно в разделе «Уведомления»).
               </div>
             </div>
             <input
@@ -458,65 +489,6 @@ export function SettingsView({
               className="mt-1 w-4 h-4 accent-[#0067C0]"
             />
           </label>
-
-          <label className="flex items-start justify-between gap-4 cursor-pointer">
-            <div>
-              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                Уведомления о событиях безопасности
-              </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Системные уведомления Windows 11 при изоляции угрозы или блокировке шифровальщика.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.notificationsEnabled}
-              onChange={(e) => onUpdateSettings({ notificationsEnabled: e.target.checked })}
-              className="mt-1 w-4 h-4 accent-[#0067C0]"
-            />
-          </label>
-
-          <div className="md:col-span-2 pt-3 border-t border-slate-200/70 dark:border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <label className="flex items-start justify-between gap-4 cursor-pointer flex-1">
-              <div>
-                <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  Звуковые оповещения
-                </div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Проигрывает системные звуки Windows (MessageBeep / WAV) при обнаружении угроз или завершении сканирования. Автоматически приглушаются в игровом режиме «Не беспокоить».
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.soundAlertsEnabled}
-                onChange={(e) => onUpdateSettings({ soundAlertsEnabled: e.target.checked })}
-                className="mt-1 w-4 h-4 accent-[#0067C0] shrink-0"
-              />
-            </label>
-
-            <div className="flex items-center gap-3 shrink-0">
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await playAlertSound('test', settings);
-                  setSoundTestStatus(
-                    res.via === 'win32-MessageBeep'
-                      ? 'Воспроизведено через Win32 MessageBeep'
-                      : 'Системный сигнал воспроизведён',
-                  );
-                }}
-                className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                <Volume2 className="w-3.5 h-3.5 text-[#0067C0] dark:text-[#4CC2FF]" />
-                <span>Проверить звук</span>
-              </button>
-              {soundTestStatus && (
-                <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                  {soundTestStatus}
-                </span>
-              )}
-            </div>
-          </div>
         </div>
       </section>
 

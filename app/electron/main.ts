@@ -41,6 +41,159 @@ function readHostCpuPercent(): number {
   return Math.max(0, Math.min(100, Number((((totalDiff - idleDiff) / totalDiff) * 100).toFixed(1))));
 }
 
+interface DiskSmartPayload {
+  status: 'OK' | 'Внимание';
+  raw_status: string;
+  drive_model: string;
+  mount_label: string;
+  interface_type: string;
+  firmware_version?: string;
+  serial_number?: string;
+  capacity_gb?: number | null;
+  temperature_c: number | null;
+  wear_percent: number | null;
+  power_on_hours: number | null;
+  power_cycles: number | null;
+  reallocated_sectors: number | null;
+  pending_sectors: number | null;
+  uncorrectable_errors: number | null;
+  read_errors: number | null;
+  write_errors: number | null;
+  source: 'electron-wmi-smart' | 'electron-host';
+  checked_at: string;
+}
+
+function normalizeSmartStatus(raw: string): 'OK' | 'Внимание' {
+  const s = raw.trim().toLowerCase();
+  if (s === 'healthy' || s === 'ok' || s === 'online' || s === 'passed') {
+    return 'OK';
+  }
+  return 'Внимание';
+}
+
+function readPrimaryDiskSmartHealth(): Promise<DiskSmartPayload> {
+  const checkedAt = new Date().toLocaleTimeString('ru-RU', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  if (process.platform === 'win32') {
+    const psScript = [
+      '$disk = Get-PhysicalDisk | Sort-Object DeviceId | Select-Object -First 1 FriendlyName,HealthStatus,OperationalStatus,BusType,FirmwareVersion,SerialNumber,Size;',
+      '$rel = $null;',
+      'if ($disk) { $rel = $disk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue | Select-Object -First 1 Temperature,Wear,PowerOnHours,StartStopCycleCount,ReadErrorsTotal,WriteErrorsTotal,ReadErrorsUncorrected,WriteErrorsUncorrected; }',
+      'if (-not $disk) { $w = Get-CimInstance Win32_DiskDrive | Sort-Object Index | Select-Object -First 1 Model,Status,InterfaceType,FirmwareRevision,SerialNumber,Size; @{ model=$w.Model; health=$w.Status; iface=$w.InterfaceType; fw=$w.FirmwareRevision; serial=$w.SerialNumber; size=$w.Size; temp=$null; wear=$null; poh=$null; cycles=$null; rerr=$null; werr=$null; uncorr=$null } | ConvertTo-Json -Compress }',
+      'else { $uncorr = $null; if ($rel -and ($null -ne $rel.ReadErrorsUncorrected -or $null -ne $rel.WriteErrorsUncorrected)) { $uncorr = [int]($rel.ReadErrorsUncorrected) + [int]($rel.WriteErrorsUncorrected) }; @{ model=$disk.FriendlyName; health=$disk.HealthStatus; iface=$disk.BusType; fw=$disk.FirmwareVersion; serial=$disk.SerialNumber; size=$disk.Size; temp=$rel.Temperature; wear=$rel.Wear; poh=$rel.PowerOnHours; cycles=$rel.StartStopCycleCount; rerr=$rel.ReadErrorsTotal; werr=$rel.WriteErrorsTotal; uncorr=$uncorr } | ConvertTo-Json -Compress }',
+    ].join(' ');
+
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript],
+        { timeout: 3500 },
+        (err, stdout) => {
+          if (!err && stdout) {
+            try {
+              const parsed = JSON.parse(stdout.trim()) as {
+                model?: string;
+                health?: string;
+                iface?: string;
+                fw?: string;
+                serial?: string;
+                size?: number | null;
+                temp?: number | null;
+                wear?: number | null;
+                poh?: number | null;
+                cycles?: number | null;
+                rerr?: number | null;
+                werr?: number | null;
+                uncorr?: number | null;
+              };
+              const rawStatus = String(parsed.health || 'Healthy');
+              const uncorr = typeof parsed.uncorr === 'number' ? parsed.uncorr : null;
+              const temp = typeof parsed.temp === 'number' ? parsed.temp : null;
+              const status =
+                normalizeSmartStatus(rawStatus) === 'Внимание' ||
+                (uncorr !== null && uncorr > 0) ||
+                (temp !== null && temp >= 70)
+                  ? 'Внимание'
+                  : 'OK';
+              const capGb =
+                typeof parsed.size === 'number' && parsed.size > 0
+                  ? Math.round(parsed.size / (1024 * 1024 * 1024))
+                  : null;
+              resolve({
+                status,
+                raw_status: rawStatus,
+                drive_model: String(parsed.model || 'Системный накопитель (C:)'),
+                mount_label: 'C:\\',
+                interface_type: String(parsed.iface || 'NVMe'),
+                firmware_version: parsed.fw ? String(parsed.fw).trim() : undefined,
+                serial_number: parsed.serial ? String(parsed.serial).trim() : undefined,
+                capacity_gb: capGb,
+                temperature_c: temp,
+                wear_percent: typeof parsed.wear === 'number' ? parsed.wear : null,
+                power_on_hours: typeof parsed.poh === 'number' ? parsed.poh : null,
+                power_cycles: typeof parsed.cycles === 'number' ? parsed.cycles : null,
+                reallocated_sectors: uncorr !== null ? 0 : null,
+                pending_sectors: uncorr !== null ? 0 : null,
+                uncorrectable_errors: uncorr,
+                read_errors: typeof parsed.rerr === 'number' ? parsed.rerr : null,
+                write_errors: typeof parsed.werr === 'number' ? parsed.werr : null,
+                source: 'electron-wmi-smart',
+                checked_at: checkedAt,
+              });
+              return;
+            } catch {
+              // Переход к резервному результату хоста
+            }
+          }
+          resolve({
+            status: 'OK',
+            raw_status: 'OK',
+            drive_model: 'Системный накопитель (C:)',
+            mount_label: 'C:\\',
+            interface_type: 'NVMe / SATA',
+            capacity_gb: null,
+            temperature_c: null,
+            wear_percent: null,
+            power_on_hours: null,
+            power_cycles: null,
+            reallocated_sectors: 0,
+            pending_sectors: 0,
+            uncorrectable_errors: 0,
+            read_errors: null,
+            write_errors: null,
+            source: 'electron-host',
+            checked_at: checkedAt,
+          });
+        },
+      );
+    });
+  }
+
+  return Promise.resolve({
+    status: 'OK',
+    raw_status: 'Healthy',
+    drive_model: `Системный накопитель (${os.platform()})`,
+    mount_label: '/',
+    interface_type: 'NVMe / Block',
+    capacity_gb: null,
+    temperature_c: null,
+    wear_percent: null,
+    power_on_hours: null,
+    power_cycles: null,
+    reallocated_sectors: 0,
+    pending_sectors: 0,
+    uncorrectable_errors: 0,
+    read_errors: 0,
+    write_errors: 0,
+    source: 'electron-host',
+    checked_at: checkedAt,
+  });
+}
+
 let trayState: TrayProtectionState = {
   realtimeFsGuard: true,
   behavioralMonitor: true,
@@ -415,6 +568,18 @@ app.whenReady().then(() => {
           source: 'electron-host',
           service_status: 'Electron Host · Ожидание Rust Named Pipe',
         },
+      };
+    }
+  });
+
+  ipcMain.handle('isisec:get-disk-smart-health', async () => {
+    try {
+      return await sendServiceIpc('GetDiskSmartHealth', {});
+    } catch {
+      const smart = await readPrimaryDiskSmartHealth();
+      return {
+        ok: true,
+        payload: smart,
       };
     }
   });

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,16 +18,22 @@ import type {
   NavSection,
   QuarantineItem,
   ScanHistoryEntry,
+  SmartThresholdAlertPayload,
   SystemLogEvent,
   WebFilterLog,
 } from '../types/antivirus';
 import { computeNextScheduledRun } from '../utils/scheduleUtils';
+import {
+  DASHBOARD_TOUR_STEPS,
+  DashboardTourGuide,
+} from './DashboardTourGuide';
 import { EventTimelineWidget } from './EventTimelineWidget';
 import { GamingModeWidget } from './GamingModeWidget';
 import { KnowledgeCenterWidget } from './KnowledgeCenterWidget';
 import { NetworkActivityWidget } from './NetworkActivityWidget';
 import { ResourceMonitorWidget } from './ResourceMonitorWidget';
 import { SystemLogWidget } from './SystemLogWidget';
+import { ThreatTrend30dWidget } from './ThreatTrend30dWidget';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -46,6 +53,7 @@ interface DashboardViewProps {
   scanHistory: ScanHistoryEntry[];
   systemEvents: SystemLogEvent[];
   onInspectQuarantine: (quarantineItemId?: string) => void;
+  onSmartThresholdAlert?: (alert: SmartThresholdAlertPayload) => void;
 }
 
 function formatQuarantineFilesLabel(count: number): string {
@@ -74,7 +82,25 @@ export function DashboardView({
   scanHistory,
   systemEvents,
   onInspectQuarantine,
+  onSmartThresholdAlert,
 }: DashboardViewProps) {
+  const [tourStepIndex, setTourStepIndex] = useState<number | null>(null);
+  const activeTourTargetId =
+    tourStepIndex !== null ? DASHBOARD_TOUR_STEPS[tourStepIndex]?.targetId ?? null : null;
+
+  useEffect(() => {
+    if (!activeTourTargetId) return;
+    const targetEl = document.getElementById(activeTourTargetId);
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeTourTargetId]);
+
+  const tourHighlightClass = (targetId: string) =>
+    activeTourTargetId === targetId
+      ? 'ring-2 ring-[#0067C0] dark:ring-[#4CC2FF] ring-offset-2 ring-offset-[#F3F6FA] dark:ring-offset-[#13161C] rounded-xl transition-shadow'
+      : '';
+
   const allCoreActive =
     settings.realtimeFsGuard && settings.behavioralMonitor && settings.ransomwareFolderShield;
 
@@ -108,7 +134,10 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       {/* Главный баннер состояния защиты */}
-      <section className="dashboard-card-enter [animation-delay:0ms] rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
+      <section
+        id="tour-hero"
+        className={`dashboard-card-enter [animation-delay:0ms] rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6 ${tourHighlightClass('tour-hero')}`}
+      >
         <div className="flex items-start gap-4">
           <div
             className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 ${
@@ -207,11 +236,22 @@ export function DashboardView({
 
       {/* Системные ресурсы (Rust-сервис) и сводка карантина */}
       <section className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-stretch">
-        <div className="xl:col-span-2 dashboard-card-enter [animation-delay:45ms]">
-          <ResourceMonitorWidget settings={settings} isUpdatingDb={isUpdatingDb} />
+        <div
+          id="tour-monitor"
+          className={`xl:col-span-2 dashboard-card-enter [animation-delay:45ms] ${tourHighlightClass('tour-monitor')}`}
+        >
+          <ResourceMonitorWidget
+            settings={settings}
+            isUpdatingDb={isUpdatingDb}
+            behavioralEvents={behavioralEvents}
+            onSmartThresholdAlert={onSmartThresholdAlert}
+          />
         </div>
 
-        <div className="dashboard-card-enter [animation-delay:90ms] rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-5 flex flex-col justify-between gap-4">
+        <div
+          id="tour-quarantine"
+          className={`dashboard-card-enter [animation-delay:90ms] rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-5 flex flex-col justify-between gap-4 ${tourHighlightClass('tour-quarantine')}`}
+        >
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1">
@@ -263,35 +303,58 @@ export function DashboardView({
         onToggleGamingDnd={() => onToggleSetting('gamingDndMode')}
         onToggleDeferScheduledScans={onToggleDeferScheduledScans}
         onNavigate={onNavigate}
-        className="dashboard-card-enter [animation-delay:135ms]"
+        className={`dashboard-card-enter [animation-delay:135ms] ${tourHighlightClass('tour-quarantine')}`}
       />
 
       {/* Сетевая активность в реальном времени (привязка к Rust-сервису) */}
-      <NetworkActivityWidget
-        settings={settings}
-        webBlockedCount={webBlockedCount}
-        onNavigate={onNavigate}
-        className="dashboard-card-enter [animation-delay:180ms]"
-      />
+      <div
+        id="tour-network-timeline"
+        className={`space-y-6 ${tourHighlightClass('tour-network-timeline')}`}
+      >
+        <NetworkActivityWidget
+          settings={settings}
+          webBlockedCount={webBlockedCount}
+          onNavigate={onNavigate}
+          className="dashboard-card-enter [animation-delay:180ms]"
+        />
 
-      {/* Хронология событий (последние 5 критических алертов) */}
-      <EventTimelineWidget
-        quarantineItems={quarantineItems}
-        behavioralEvents={behavioralEvents}
-        webLogs={webLogs}
-        onInspectInQuarantine={onInspectQuarantine}
-        className="dashboard-card-enter [animation-delay:225ms]"
-      />
+        {/* Интерактивный график обнаружения угроз за последние 30 дней */}
+        <ThreatTrend30dWidget
+          quarantineItems={quarantineItems}
+          behavioralEvents={behavioralEvents}
+          webLogs={webLogs}
+          scanHistory={scanHistory}
+          onNavigate={onNavigate}
+          className="dashboard-card-enter [animation-delay:200ms]"
+        />
+
+        {/* Хронология событий (последние 5 критических алертов) */}
+        <EventTimelineWidget
+          quarantineItems={quarantineItems}
+          behavioralEvents={behavioralEvents}
+          webLogs={webLogs}
+          scanHistory={scanHistory}
+          onInspectInQuarantine={onInspectQuarantine}
+          onNavigate={onNavigate}
+          className="dashboard-card-enter [animation-delay:225ms]"
+        />
+      </div>
 
       {/* Журнал системы в реальном времени (последние 5 критических событий с фильтрацией) */}
-      <SystemLogWidget
-        events={systemEvents}
-        onNavigate={onNavigate}
-        className="dashboard-card-enter [animation-delay:245ms]"
-      />
+      <div id="tour-system-log" className={tourHighlightClass('tour-system-log')}>
+        <SystemLogWidget
+          events={systemEvents}
+          onNavigate={onNavigate}
+          className="dashboard-card-enter [animation-delay:245ms]"
+        />
+      </div>
 
       {/* 4 ключевых экрана защиты */}
-      <section aria-labelledby="shields-heading" className="space-y-3">
+      <section
+        id="tour-shields"
+        aria-labelledby="shields-heading"
+        className={`space-y-3 p-1 -m-1 ${tourHighlightClass('tour-shields')}`}
+      >
         <div className="flex items-center justify-between">
           <h3
             id="shields-heading"
@@ -472,11 +535,22 @@ export function DashboardView({
         </div>
       </section>
 
-      {/* Центр знаний: частые вопросы и быстрые переходы */}
+      {/* Центр знаний: частые вопросы, быстрые переходы и запуск обучения */}
       <KnowledgeCenterWidget
         onNavigate={onNavigate}
+        onStartTour={() => setTourStepIndex(0)}
+        isTourActive={tourStepIndex !== null}
         className="dashboard-card-enter [animation-delay:480ms]"
       />
+
+      {tourStepIndex !== null && (
+        <DashboardTourGuide
+          stepIndex={tourStepIndex}
+          onChangeStep={(next) => setTourStepIndex(next)}
+          onClose={() => setTourStepIndex(null)}
+          onNavigate={onNavigate}
+        />
+      )}
     </div>
   );
 }

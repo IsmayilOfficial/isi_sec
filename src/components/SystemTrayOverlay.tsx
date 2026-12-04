@@ -1,13 +1,15 @@
 import {
   AlertTriangle,
+  Bell,
   Check,
   MonitorDown,
   RefreshCw,
   ScanSearch,
   ShieldAlert,
   ShieldCheck,
+  X,
 } from 'lucide-react';
-import type { AppSettings } from '../types/antivirus';
+import type { AppSettings, TrayNotificationToast } from '../types/antivirus';
 
 interface SystemTrayOverlayProps {
   isMinimized: boolean;
@@ -15,6 +17,8 @@ interface SystemTrayOverlayProps {
   settings: AppSettings;
   dbVersion: string;
   quarantineCount: number;
+  trayNotification?: TrayNotificationToast | null;
+  onDismissTrayNotification?: () => void;
   onRestoreWindow: () => void;
   onToggleTrayMenu: () => void;
   onCloseTrayMenu: () => void;
@@ -29,6 +33,8 @@ export function SystemTrayOverlay({
   settings,
   dbVersion,
   quarantineCount,
+  trayNotification = null,
+  onDismissTrayNotification,
   onRestoreWindow,
   onToggleTrayMenu,
   onCloseTrayMenu,
@@ -46,6 +52,40 @@ export function SystemTrayOverlay({
     : settings.gamingDndMode
       ? 'Защищено · Не беспокоить'
       : 'Устройство защищено';
+
+  const trayBalloon = settings.trayNotificationsEnabled && trayNotification && (
+    <div
+      role="status"
+      aria-live={trayNotification.severity === 'critical' ? 'assertive' : 'polite'}
+      className="w-80 rounded-xl bg-white/95 dark:bg-[#1F242E]/95 backdrop-blur-xl border border-slate-200 dark:border-slate-700/90 shadow-xl p-3.5 text-xs text-slate-800 dark:text-slate-100"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {trayNotification.severity === 'critical' ? (
+            <ShieldAlert className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+          ) : (
+            <Bell className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
+          )}
+          <span className="font-semibold truncate">{trayNotification.title}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onDismissTrayNotification}
+          aria-label="Закрыть уведомление в трее"
+          className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <p className="mt-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
+        {trayNotification.message}
+      </p>
+      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+        <span>Системный трей Windows</span>
+        <span>{trayNotification.timestamp}</span>
+      </div>
+    </div>
+  );
 
   const trayContextMenu = trayMenuOpen && (
     <div
@@ -137,6 +177,19 @@ export function SystemTrayOverlay({
 
         <button
           type="button"
+          role="menuitemcheckbox"
+          aria-checked={settings.trayNotificationsEnabled}
+          onClick={() => onToggleSetting('trayNotificationsEnabled')}
+          className="w-full px-3.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/80 flex items-center justify-between gap-2"
+        >
+          <span>Уведомления в трее</span>
+          {settings.trayNotificationsEnabled && (
+            <Check className="w-3.5 h-3.5 text-[#0067C0] dark:text-[#4CC2FF]" />
+          )}
+        </button>
+
+        <button
+          type="button"
           role="menuitem"
           onClick={() => {
             onUpdateDatabases();
@@ -156,16 +209,23 @@ export function SystemTrayOverlay({
   );
 
   if (!isMinimized) {
-    return trayMenuOpen ? (
-      <div className="fixed inset-0 z-50 no-print" onClick={onCloseTrayMenu}>
-        <div
-          className="fixed bottom-14 right-6"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {trayContextMenu}
-        </div>
-      </div>
-    ) : null;
+    return (
+      <>
+        {trayBalloon && (
+          <div className="fixed bottom-4 right-4 z-50 no-print">{trayBalloon}</div>
+        )}
+        {trayMenuOpen && (
+          <div className="fixed inset-0 z-50 no-print" onClick={onCloseTrayMenu}>
+            <div
+              className="fixed bottom-14 right-6"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {trayContextMenu}
+            </div>
+          </div>
+        )}
+      </>
+    );
   }
 
   return (
@@ -214,6 +274,9 @@ export function SystemTrayOverlay({
         </div>
 
         <div className="flex items-center gap-3">
+          {trayBalloon && !trayMenuOpen && (
+            <div className="absolute bottom-14 right-4 z-50">{trayBalloon}</div>
+          )}
           {trayMenuOpen && (
             <div className="absolute bottom-14 right-4 z-50">
               {trayContextMenu}

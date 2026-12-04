@@ -130,8 +130,21 @@ export interface SystemLogEvent {
   title: string;
   target: string;
   processName: string;
-  outcome: 'Заблокировано' | 'Разрешено' | 'Изолировано' | 'Изменено';
+  outcome: 'Заблокировано' | 'Разрешено' | 'Изолировано' | 'Изменено' | 'Превышен порог';
   targetSection?: NavSection;
+}
+
+export interface FirewallAppRule {
+  id: string;
+  appName: string;
+  exePath: string;
+  processName: string;
+  portProtocol: string;
+  activeInboundConnections: number;
+  rxBytesPerSec: number;
+  blockInbound: boolean;
+  lastActivity: string;
+  custom?: boolean;
 }
 
 export interface WebBlockedDomain {
@@ -193,6 +206,9 @@ export interface AppSettings {
   sensitivity: SensitivityLevel;
   scanSchedule: ScanScheduleConfig;
   notificationsEnabled: boolean;
+  criticalAlertsEnabled: boolean;
+  criticalAlertsBypassDnd: boolean;
+  trayNotificationsEnabled: boolean;
   soundAlertsEnabled: boolean;
   gamingDndMode: boolean;
   cloudHashOptIn: boolean;
@@ -205,6 +221,14 @@ export interface AppSettings {
   telemetryEnabled: false;
   themeMode: ThemeMode;
   themeSchedule: ThemeScheduleConfig;
+}
+
+export interface TrayNotificationToast {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'critical' | 'info';
+  timestamp: string;
 }
 
 export interface SystemResourceMetrics {
@@ -244,4 +268,53 @@ export interface NetworkActivityMetrics {
   history24h: HourlyBlockedPoint[];
   source: 'rust-service' | 'electron-host' | 'browser-telemetry';
   sampledAt: string;
+}
+
+export type DiskSmartStatus = 'OK' | 'Внимание';
+
+export interface SmartAttributeRow {
+  id: string;
+  name: string;
+  current: number;
+  worst: number;
+  threshold: number;
+  rawValue: string;
+  status: DiskSmartStatus;
+}
+
+export interface DiskSmartHealth {
+  status: DiskSmartStatus;
+  rawStatus: string;
+  driveModel: string;
+  mountLabel: string;
+  interfaceType: string;
+  firmwareVersion?: string;
+  serialNumber?: string;
+  capacityGb?: number | null;
+  temperatureC: number | null;
+  wearPercent: number | null;
+  powerOnHours?: number | null;
+  powerCycles?: number | null;
+  reallocatedSectors?: number | null;
+  pendingSectors?: number | null;
+  uncorrectableErrors?: number | null;
+  readErrors?: number | null;
+  writeErrors?: number | null;
+  quotaGb?: number | null;
+  smartAttributes?: SmartAttributeRow[];
+  source: 'electron-wmi-smart' | 'electron-host' | 'rust-service' | 'browser-telemetry';
+  checkedAt: string;
+}
+
+export interface SmartThresholdAlertPayload {
+  driveModel: string;
+  mountLabel: string;
+  violatedAttributes: Array<{
+    id: string;
+    name: string;
+    rawValue: string;
+    thresholdLabel: string;
+  }>;
+  isSimulatedTest?: boolean;
+  summary: string;
 }

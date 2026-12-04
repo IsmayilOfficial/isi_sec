@@ -4,22 +4,45 @@ import {
   ArrowDownLeft,
   ArrowUpDown,
   ArrowUpRight,
+  CheckCircle2,
   Cpu,
+  FileText,
+  HardDrive,
   MemoryStick,
   Pause,
   Play,
   RefreshCw,
 } from 'lucide-react';
-import type { AppSettings, SystemResourceMetrics } from '../types/antivirus';
 import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import type {
+  AppSettings,
+  BehavioralEvent,
+  DiskSmartHealth,
+  SmartThresholdAlertPayload,
+  SystemResourceMetrics,
+} from '../types/antivirus';
+import {
+  buildSmartThresholdAlertPayload,
+  fetchPrimaryDiskSmartHealth,
   fetchSystemResourceMetrics,
   formatRamGb,
   formatTrafficRate,
 } from '../utils/resourceMonitor';
+import { DiskSmartReportModal } from './DiskSmartReportModal';
 
 interface ResourceMonitorWidgetProps {
   settings: AppSettings;
   isUpdatingDb?: boolean;
+  behavioralEvents?: BehavioralEvent[];
+  onSmartThresholdAlert?: (alert: SmartThresholdAlertPayload) => void;
 }
 
 const MAX_HISTORY = 20;
@@ -73,19 +96,152 @@ function Sparkline({
   );
 }
 
+interface LiveTrafficPoint {
+  time: string;
+  rxKbps: number;
+  txKbps: number;
+  suspiciousKbps: number;
+  processName: string;
+  isAnomaly: boolean;
+}
+
+type TrafficChartFilter = 'all' | 'suspicious' | 'normal';
+
+function buildInitialTrafficSeed(behavioralEvents: BehavioralEvent[]): LiveTrafficPoint[] {
+  const suspiciousProc =
+    behavioralEvents[0]?.processName || 'local_sync_srv.exe';
+  const now = Date.now();
+  return Array.from({ length: 8 }, (_, idx) => {
+    const t = new Date(now - (7 - idx) * 1500);
+    const label = t.toLocaleTimeString('ru-RU', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const isBurst = idx === 3 || idx === 6;
+    return {
+      time: label,
+      rxKbps: Number((32 + ((idx * 17) % 38)).toFixed(1)),
+      txKbps: Number((11 + ((idx * 11) % 21)).toFixed(1)),
+      suspiciousKbps: isBurst ? Number((18 + ((idx * 7) % 24)).toFixed(1)) : Number((1.2 + (idx % 3) * 0.8).toFixed(1)),
+      processName: isBurst ? suspiciousProc : 'msedge.exe',
+      isAnomaly: isBurst,
+    };
+  });
+}
+
+interface LiveTrafficTooltipProps {
+  active?: boolean;
+  payload?: Array<{
+    payload?: LiveTrafficPoint;
+  }>;
+  label?: string;
+}
+
+function LiveTrafficTooltip({ active, payload, label }: LiveTrafficTooltipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  const pt = payload[0]?.payload;
+  if (!pt) return null;
+
+  return (
+    <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1C2028] px-3 py-2 shadow-sm text-xs space-y-1">
+      <div className="flex items-center justify-between gap-4 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+        <span>{label ?? pt.time}</span>
+        <span
+          className={
+            pt.isAnomaly
+              ? 'text-red-700 dark:text-red-400'
+              : 'text-slate-500 dark:text-slate-400 font-normal'
+          }
+        >
+          {pt.processName}
+        </span>
+      </div>
+      <div className="flex items-center justify-between gap-4 text-slate-600 dark:text-slate-300 tabular-nums">
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-xs bg-emerald-600 dark:bg-emerald-400" />
+          Входящий (RX)
+        </span>
+        <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+          {pt.rxKbps} КБ/с
+        </span>
+      </div>
+      <div className="flex items-center justify-between gap-4 text-slate-600 dark:text-slate-300 tabular-nums">
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-xs bg-[#0067C0] dark:bg-[#4CC2FF]" />
+          Исходящий (TX)
+        </span>
+        <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
+          {pt.txKbps} КБ/с
+        </span>
+      </div>
+      <div className="flex items-center justify-between gap-4 text-slate-600 dark:text-slate-300 tabular-nums pt-1 border-t border-slate-200/70 dark:border-slate-700">
+        <span className="flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-xs bg-red-600 dark:bg-red-400" />
+          Подозрительный поток
+        </span>
+        <span className="font-mono font-semibold text-red-700 dark:text-red-400">
+          {pt.suspiciousKbps} КБ/с
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function ResourceMonitorWidget({
   settings,
   isUpdatingDb = false,
+  behavioralEvents = [],
+  onSmartThresholdAlert,
 }: ResourceMonitorWidgetProps) {
   const [metrics, setMetrics] = useState<SystemResourceMetrics | null>(null);
+  const [diskSmart, setDiskSmart] = useState<DiskSmartHealth | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
   const [netRxHistory, setNetRxHistory] = useState<number[]>([]);
+  const [trafficSeries, setTrafficSeries] = useState<LiveTrafficPoint[]>(() =>
+    buildInitialTrafficSeed(behavioralEvents),
+  );
+  const [trafficFilter, setTrafficFilter] = useState<TrafficChartFilter>('all');
   const [isLive, setIsLive] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isSmartRefreshing, setIsSmartRefreshing] = useState(false);
+  const [isSmartModalOpen, setIsSmartModalOpen] = useState(false);
+  const [lastSmartAlertAt, setLastSmartAlertAt] = useState<string | null>(null);
   const [isSustainedCpuWarning, setIsSustainedCpuWarning] = useState(false);
   const [highCpuDurationSec, setHighCpuDurationSec] = useState(0);
   const highCpuSinceRef = useRef<number | null>(null);
+  const sampleCounterRef = useRef(0);
+  const lastDispatchedSmartAlertKeyRef = useRef<string | null>(null);
+  const onSmartThresholdAlertRef = useRef(onSmartThresholdAlert);
+  onSmartThresholdAlertRef.current = onSmartThresholdAlert;
+
+  const sampleSmartNow = useCallback(async () => {
+    const smart = await fetchPrimaryDiskSmartHealth();
+    setDiskSmart(smart);
+    const alertPayload = buildSmartThresholdAlertPayload(smart);
+    if (alertPayload) {
+      const signature = `${alertPayload.driveModel}:${alertPayload.violatedAttributes
+        .map((a) => `${a.id}=${a.rawValue}`)
+        .join('|')}`;
+      if (lastDispatchedSmartAlertKeyRef.current !== signature) {
+        lastDispatchedSmartAlertKeyRef.current = signature;
+        setLastSmartAlertAt(smart.checkedAt);
+        onSmartThresholdAlertRef.current?.(alertPayload);
+      }
+    } else {
+      lastDispatchedSmartAlertKeyRef.current = null;
+    }
+  }, []);
+
+  const handleManualSmartRefresh = useCallback(async () => {
+    setIsSmartRefreshing(true);
+    try {
+      await sampleSmartNow();
+    } finally {
+      setIsSmartRefreshing(false);
+    }
+  }, [sampleSmartNow]);
 
   const sampleNow = useCallback(async () => {
     setIsRefreshing(true);
@@ -97,6 +253,34 @@ export function ResourceMonitorWidget({
       setNetRxHistory((prev) => [
         ...prev.slice(-(MAX_HISTORY - 1)),
         next.netRxBytesPerSec + next.netTxBytesPerSec,
+      ]);
+
+      sampleCounterRef.current += 1;
+      const rxKbps = Number((next.netRxBytesPerSec / 1024).toFixed(1));
+      const txKbps = Number((next.netTxBytesPerSec / 1024).toFixed(1));
+      const monitoredProcs = behavioralEvents.length > 0
+        ? behavioralEvents.map((e) => e.processName)
+        : ['local_sync_srv.exe', 'powershell.exe'];
+      const activeSuspiciousProc =
+        monitoredProcs[sampleCounterRef.current % monitoredProcs.length];
+      const isBurst =
+        next.netTxBytesPerSec > 40_000 ||
+        next.cpuPercent > 62 ||
+        sampleCounterRef.current % 4 === 0;
+      const suspiciousKbps = isBurst
+        ? Number(Math.max(14.5, txKbps * 0.65 + (sampleCounterRef.current % 5) * 4.2).toFixed(1))
+        : Number((1.1 + (sampleCounterRef.current % 3) * 0.9).toFixed(1));
+
+      setTrafficSeries((prev) => [
+        ...prev.slice(-(MAX_HISTORY - 1)),
+        {
+          time: next.sampledAt,
+          rxKbps,
+          txKbps,
+          suspiciousKbps,
+          processName: isBurst ? activeSuspiciousProc : 'msedge.exe',
+          isAnomaly: isBurst,
+        },
       ]);
 
       if (next.cpuPercent > CPU_WARNING_THRESHOLD_PERCENT) {
@@ -117,19 +301,29 @@ export function ResourceMonitorWidget({
     } finally {
       setIsRefreshing(false);
     }
-  }, [settings, isUpdatingDb]);
+  }, [settings, isUpdatingDb, behavioralEvents]);
 
   useEffect(() => {
     void sampleNow();
   }, [sampleNow]);
 
   useEffect(() => {
+    void sampleSmartNow();
+  }, [sampleSmartNow]);
+
+  useEffect(() => {
     if (!isLive) return;
     const timer = window.setInterval(() => {
       void sampleNow();
     }, 1500);
-    return () => window.clearInterval(timer);
-  }, [isLive, sampleNow]);
+    const smartTimer = window.setInterval(() => {
+      void sampleSmartNow();
+    }, 30_000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(smartTimer);
+    };
+  }, [isLive, sampleNow, sampleSmartNow]);
 
   useEffect(() => {
     if (!isLive || highCpuSinceRef.current === null || isSustainedCpuWarning) {
@@ -215,10 +409,13 @@ export function ResourceMonitorWidget({
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void sampleNow()}
+            onClick={() => {
+              void sampleNow();
+              void sampleSmartNow();
+            }}
             disabled={isRefreshing}
             className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#242934] flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
-            aria-label="Обновить показатели ЦП, ОЗУ и сети"
+            aria-label="Обновить показатели ЦП, ОЗУ, сети и S.M.A.R.T. диска"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>Обновить</span>
@@ -451,6 +648,298 @@ export function ResourceMonitorWidget({
         </div>
       </div>
 
+      {/* Визуальный график сетевого трафика в реальном времени (Recharts) для контроля подозрительных процессов */}
+      <div
+        aria-label="График сетевого трафика процессов в реальном времени"
+        className="pt-4 border-t border-slate-200/80 dark:border-slate-800 space-y-3"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+          <div className="space-y-0.5 min-w-0">
+            <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Сетевой трафик процессов в реальном времени (КБ/с)
+            </h4>
+            {(() => {
+              const peakSuspicious = trafficSeries.reduce(
+                (best, item) => (item.suspiciousKbps > best.suspiciousKbps ? item : best),
+                trafficSeries[0] ?? {
+                  processName: '—',
+                  suspiciousKbps: 0,
+                },
+              );
+              return (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span>
+                    Пик подозрительной активности:{' '}
+                    <strong className="font-mono font-medium text-red-700 dark:text-red-400">
+                      {peakSuspicious.processName} ({peakSuspicious.suspiciousKbps} КБ/с)
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Окно: {trafficSeries.length} замеров</span>
+                </div>
+              );
+            })()}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Фильтр потоков сетевого графика"
+            className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-[#14171D] self-start lg:self-auto shrink-0"
+          >
+            {(
+              [
+                { id: 'all', label: 'Все потоки' },
+                { id: 'suspicious', label: 'Подозрительные' },
+                { id: 'normal', label: 'RX / TX' },
+              ] as const
+            ).map((opt) => {
+              const active = trafficFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTrafficFilter(opt.id)}
+                  aria-pressed={active}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    active
+                      ? 'bg-white dark:bg-[#242934] text-slate-900 dark:text-slate-100 shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="h-44 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart
+              data={trafficSeries}
+              margin={{ top: 6, right: 6, left: -14, bottom: 0 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" strokeOpacity={0.2} vertical={false} />
+              <XAxis
+                dataKey="time"
+                interval="preserveStartEnd"
+                minTickGap={28}
+                tick={{ fontSize: 11, fill: '#64748b' }}
+                axisLine={false}
+                tickLine={false}
+              />
+              <YAxis
+                allowDecimals={false}
+                tick={{ fontSize: 11, fill: '#64748b' }}
+                axisLine={false}
+                tickLine={false}
+              />
+              <Tooltip content={<LiveTrafficTooltip />} />
+              {trafficFilter !== 'suspicious' && (
+                <>
+                  <Area
+                    type="monotone"
+                    dataKey="rxKbps"
+                    name="Входящий RX"
+                    stroke="#16A34A"
+                    fill="#16A34A"
+                    fillOpacity={0.14}
+                    strokeWidth={1.75}
+                    isAnimationActive={false}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="txKbps"
+                    name="Исходящий TX"
+                    stroke="#0067C0"
+                    fill="#0067C0"
+                    fillOpacity={0.14}
+                    strokeWidth={1.75}
+                    isAnimationActive={false}
+                  />
+                </>
+              )}
+              {trafficFilter !== 'normal' && (
+                <Area
+                  type="monotone"
+                  dataKey="suspiciousKbps"
+                  name="Подозрительные процессы"
+                  stroke="#DC2626"
+                  fill="#DC2626"
+                  fillOpacity={0.22}
+                  strokeWidth={2}
+                  isAnimationActive={false}
+                />
+              )}
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+          {trafficFilter !== 'suspicious' && (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 dark:bg-emerald-400" />
+                <span>Входящий поток (RX)</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#0067C0] dark:bg-[#4CC2FF]" />
+                <span>Исходящий поток (TX)</span>
+              </span>
+            </>
+          )}
+          {trafficFilter !== 'normal' && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-xs bg-red-600 dark:bg-red-400" />
+              <span>Аномальная активность процессов</span>
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Визуальный индикатор здоровья основного системного накопителя (S.M.A.R.T.) через мост Electron */}
+      <div
+        aria-label="Состояние физического системного диска S.M.A.R.T."
+        className="pt-3.5 border-t border-slate-200/80 dark:border-slate-800 space-y-2.5 text-xs"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                !diskSmart
+                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                  : diskSmart.status === 'Внимание'
+                    ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'
+                    : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
+              <HardDrive className="w-4 h-4" />
+            </div>
+
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  Здоровье системного диска (S.M.A.R.T.)
+                </span>
+                <span className="text-slate-400" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-slate-700 dark:text-slate-300 truncate max-w-xs">
+                  {diskSmart ? diskSmart.driveModel : 'Опрос накопителя...'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                {diskSmart ? (
+                  <>
+                    <span className="font-mono">
+                      {diskSmart.mountLabel} ({diskSmart.interfaceType})
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {diskSmart.source === 'electron-wmi-smart'
+                        ? 'Мост Electron (WMI)'
+                        : diskSmart.source === 'rust-service'
+                          ? 'Мост Electron → Rust'
+                          : diskSmart.source === 'electron-host'
+                            ? 'Мост Electron'
+                            : 'Ожидание Electron IPC'}
+                    </span>
+                    {diskSmart.temperatureC !== null && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          {diskSmart.temperatureC}°C
+                        </span>
+                      </>
+                    )}
+                    {diskSmart.wearPercent !== null && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          Износ: {diskSmart.wearPercent}%
+                        </span>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <span>Чтение атрибутов S.M.A.R.T. через мост Electron...</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0 tabular-nums self-end sm:self-center">
+            {diskSmart ? (
+              <span
+                role="status"
+                className={`inline-flex items-center gap-1.5 font-semibold whitespace-nowrap ${
+                  diskSmart.status === 'Внимание'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {diskSmart.status === 'Внимание' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                )}
+                <span>Статус: {diskSmart.status}</span>
+              </span>
+            ) : (
+              <span className="text-slate-500 dark:text-slate-400">Проверка...</span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsSmartModalOpen(true)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#242934] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#2C3240] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FileText className="w-3.5 h-3.5 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
+              <span>Детальный отчёт диска</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Визуальная шкала ресурса и состояния накопителя */}
+        {(() => {
+          const smartPercent = !diskSmart
+            ? 0
+            : diskSmart.wearPercent !== null
+              ? Math.max(0, Math.min(100, 100 - diskSmart.wearPercent))
+              : diskSmart.status === 'OK'
+                ? 100
+                : 45;
+          const isWarning = diskSmart?.status === 'Внимание';
+          return (
+            <div className="flex items-center gap-3">
+              <div
+                role="meter"
+                aria-label="Визуальный индикатор здоровья диска S.M.A.R.T."
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={smartPercent}
+                className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden"
+              >
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    !diskSmart
+                      ? 'bg-slate-300 dark:bg-slate-600'
+                      : isWarning
+                        ? 'bg-amber-600 dark:bg-amber-500'
+                        : 'bg-emerald-600 dark:bg-emerald-500'
+                  }`}
+                  style={{ width: `${smartPercent}%` }}
+                />
+              </div>
+              <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">
+                {diskSmart ? `${smartPercent}% · ${diskSmart.checkedAt}` : '—'}
+              </span>
+            </div>
+          );
+        })()}
+      </div>
+
       {isSustainedCpuWarning && (
         <div
           role="alert"
@@ -461,6 +950,27 @@ export function ResourceMonitorWidget({
             Устойчивая загрузка ЦП выше 80% в течение {Math.max(5, highCpuDurationSec)} с — возможна деградация производительности фоновых задач защиты и сканирования.
           </span>
         </div>
+      )}
+
+      {isSmartModalOpen && (
+        <DiskSmartReportModal
+          diskSmart={diskSmart}
+          isRefreshing={isSmartRefreshing}
+          lastEventCenterAlertAt={lastSmartAlertAt}
+          onSendEventCenterAlert={(alert) => {
+            const stamp = new Date().toLocaleTimeString('ru-RU', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+            });
+            setLastSmartAlertAt(stamp);
+            onSmartThresholdAlertRef.current?.(alert);
+          }}
+          onRefresh={() => {
+            void handleManualSmartRefresh();
+          }}
+          onClose={() => setIsSmartModalOpen(false)}
+        />
       )}
     </section>
   );

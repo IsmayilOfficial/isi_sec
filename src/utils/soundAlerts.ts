@@ -1,6 +1,6 @@
 import type { AppSettings } from '../types/antivirus';
 
-export type AlertSoundKind = 'threat' | 'scan_complete' | 'test';
+export type AlertSoundKind = 'threat' | 'scan_complete' | 'test' | 'test_critical';
 
 let sharedAudioCtx: AudioContext | null = null;
 
@@ -24,13 +24,14 @@ function playWebChime(kind: AlertSoundKind): void {
   if (!ctx) return;
 
   const now = ctx.currentTime;
+  const effectiveKind = kind === 'test_critical' ? 'threat' : kind;
   const tones: Array<{ freq: number; start: number; dur: number; type: OscillatorType; gain: number }> =
-    kind === 'threat'
+    effectiveKind === 'threat'
       ? [
           { freq: 587.33, start: 0, dur: 0.14, type: 'triangle', gain: 0.16 },
           { freq: 440.0, start: 0.15, dur: 0.22, type: 'triangle', gain: 0.18 },
         ]
-      : kind === 'scan_complete'
+      : effectiveKind === 'scan_complete'
         ? [
             { freq: 523.25, start: 0, dur: 0.1, type: 'sine', gain: 0.11 },
             { freq: 659.25, start: 0.11, dur: 0.12, type: 'sine', gain: 0.12 },
@@ -67,18 +68,30 @@ export async function playAlertSound(
   kind: AlertSoundKind,
   settings: AppSettings,
 ): Promise<{ played: boolean; via: string }> {
-  const isManualTest = kind === 'test';
-  if (!settings.soundAlertsEnabled && !isManualTest) {
-    return { played: false, via: 'disabled' };
+  const isManualTest = kind === 'test' || kind === 'test_critical';
+  const isCritical = kind === 'threat' || kind === 'test_critical';
+
+  if (!isManualTest) {
+    if (!settings.soundAlertsEnabled) {
+      return { played: false, via: 'disabled' };
+    }
+    if (isCritical && !settings.criticalAlertsEnabled) {
+      return { played: false, via: 'critical-disabled' };
+    }
+    if (!isCritical && !settings.notificationsEnabled) {
+      return { played: false, via: 'info-disabled' };
+    }
+    if (settings.gamingDndMode && !(isCritical && settings.criticalAlertsBypassDnd)) {
+      return { played: false, via: 'gaming-dnd-muted' };
+    }
   }
-  if (settings.gamingDndMode && !isManualTest) {
-    return { played: false, via: 'gaming-dnd-muted' };
-  }
+
+  const bridgeKind = kind === 'test_critical' ? 'threat' : kind;
 
   const bridge = (window as unknown as {
     isiSecBridge?: {
       playSoundAlert?: (
-        k: AlertSoundKind,
+        k: 'threat' | 'scan_complete' | 'test',
         wavPath?: string,
       ) => Promise<{ ok?: boolean; api?: string }>;
     };
@@ -86,7 +99,7 @@ export async function playAlertSound(
 
   if (bridge?.playSoundAlert) {
     try {
-      const res = await bridge.playSoundAlert(kind);
+      const res = await bridge.playSoundAlert(bridgeKind);
       if (res?.ok) {
         return { played: true, via: res.api || 'win32-MessageBeep' };
       }
