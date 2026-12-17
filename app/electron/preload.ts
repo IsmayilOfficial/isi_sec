@@ -115,6 +115,7 @@ contextBridge.exposeInMainWorld('isiSecBridge', {
   setAutoUpdate: (enabled: boolean) => ipcRenderer.invoke('isisec:set-auto-update', enabled),
   checkSignatureUpdates: (currentVersion: string) =>
     ipcRenderer.invoke('isisec:check-signature-updates', currentVersion),
+  rollbackSignatureUpdate: () => ipcRenderer.invoke('isisec:rollback-signature-update'),
   getNetworkActivity: () => ipcRenderer.invoke('isisec:get-network-activity'),
   setQuarantineAutoPurge: (enabled: boolean, maxAgeDays = 30) =>
     ipcRenderer.invoke('isisec:set-quarantine-auto-purge', { enabled, maxAgeDays }),

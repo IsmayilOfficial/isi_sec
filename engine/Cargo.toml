@@ -10,10 +10,10 @@ name = "isisec_engine"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-aho-corasick = "1.1"
 goblin = "0.9"
 memmap2 = "0.9"
 rayon = "1.10"
+yara-x = "1.0"
 reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

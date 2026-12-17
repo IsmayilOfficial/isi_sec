@@ -25,5 +25,5 @@
       "min_matches": 2
     }
   ],
-  "yara_source": "rule Bundle_PS_Bypass {\n  meta:\n    description = \"Heuristic PowerShell ExecutionPolicy Bypass\"\n    severity = \"medium\"\n  strings:\n    $a = \"powershell\"\n    $b = \"-ExecutionPolicy Bypass\"\n  condition:\n    all of them\n}"
+  "yara_source": "rule Bundle_PS_Bypass {\n  meta:\n    author = \"isiSec Security Team\"\n    license = \"Apache-2.0\"\n    description = \"Heuristic PowerShell ExecutionPolicy Bypass\"\n    severity = \"medium\"\n  strings:\n    $ps = /\\bpowershell(?:\\.exe)?\\b/i ascii wide\n    $bypass = \"-ExecutionPolicy Bypass\" nocase ascii wide\n  condition:\n    filesize < 8MB and $ps and $bypass\n}"
 }

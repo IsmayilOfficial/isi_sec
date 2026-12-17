@@ -2348,6 +2348,8 @@ fn execute_request_sync(
                     "signatures_added": 0,
                     "signature_verified": true,
                     "hot_reloaded": false,
+                    "feed_configured": false,
+                    "engine": "YARA-X",
                     "alg": "Ed25519+SHA-256",
                     "checked_at": ts,
                 }));
@@ -2382,7 +2384,7 @@ fn execute_request_sync(
                             "service",
                             "info",
                             &format!(
-                                "Применено подписанное обновление баз v{} (seq={}): SHA-256={}, YARA={}, ключ={}",
+                                "Применено подписанное обновление баз v{} (seq={}): SHA-256={}, YARA-X={}, ключ={}",
                                 meta.version, meta.sequence, new_sigs, new_yara, meta.key_id
                             ),
                             &state.paths.db_dir.join("active").to_string_lossy(),
@@ -2405,6 +2407,8 @@ fn execute_request_sync(
                         "key_id": meta.key_id,
                         "previous_preserved": previous_preserved,
                         "hot_reloaded": true,
+                        "feed_configured": true,
+                        "engine": "YARA-X",
                         "alg": "Ed25519+SHA-256",
                         "checked_at": ts,
                     }))
@@ -2424,6 +2428,8 @@ fn execute_request_sync(
                         "signature_verified": true,
                         "key_id": meta.key_id,
                         "hot_reloaded": false,
+                        "feed_configured": true,
+                        "engine": "YARA-X",
                         "alg": "Ed25519+SHA-256",
                         "checked_at": ts,
                     }))
@@ -2480,6 +2486,7 @@ fn execute_request_sync(
                         "signatures_total": sigs,
                         "yara_rules_total": rules,
                         "hot_reloaded": true,
+                        "engine": "YARA-X",
                     }))
                 }
                 Err(err) => IpcResponse::err(err.code(), err.to_string(), false),

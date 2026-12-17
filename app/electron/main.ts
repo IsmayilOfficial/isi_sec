@@ -45,6 +45,8 @@ const ALLOWED_SERVICE_METHODS = new Set([
   'ManageFirewallRule',
   'GetFirewallRules',
   'GetSystemEvents',
+  'CheckSignatureUpdates',
+  'RollbackSignatureUpdate',
 ]);
 const ALLOWED_SENSITIVITIES = new Set(['basic', 'balanced', 'strict']);
 const ALLOWED_SHIELDS = new Set([
@@ -1159,10 +1161,11 @@ app.whenReady().then(() => {
     assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('SetAutoUpdate', { enabled: Boolean(enabled) });
-    } catch {
+    } catch (err) {
       return {
-        ok: true,
-        payload: { auto_update_enabled: Boolean(enabled), via: 'electron-fallback' },
+        ok: false,
+        unavailable: true,
+        error: err instanceof Error ? err.message : 'Служба isiSecService недоступна по Named Pipe',
       };
     }
   });
@@ -1173,24 +1176,24 @@ app.whenReady().then(() => {
     const cleanVer = /^\d{4}\.\d{2}\.\d{2}-\d{1,4}$/.test(rawVer) ? rawVer : '2026.12.01-01';
     try {
       return await sendServiceIpc('CheckSignatureUpdates', { current_version: cleanVer });
-    } catch {
-      const parts = cleanVer.split('-');
-      const nextNum = parts.length === 2 ? Number(parts[1]) + 1 : 2;
-      const nextVersion =
-        parts.length === 2 && Number.isFinite(nextNum)
-          ? `${parts[0]}-${String(nextNum).padStart(2, '0')}`
-          : '2026.12.01-02';
+    } catch (err) {
       return {
-        ok: true,
-        payload: {
-          updated: true,
-          previous_version: cleanVer,
-          new_version: nextVersion,
-          signatures_added: 148,
-          signature_verified: true,
-          alg: 'Ed25519+SHA-256',
-          via: 'electron-updater-fallback',
-        },
+        ok: false,
+        unavailable: true,
+        error: err instanceof Error ? err.message : 'Служба обновлений isiSecService недоступна по Named Pipe',
+      };
+    }
+  });
+
+  ipcMain.handle('isisec:rollback-signature-update', async (event) => {
+    assertTrustedIpcSender(event);
+    try {
+      return await sendServiceIpc('RollbackSignatureUpdate', {});
+    } catch (err) {
+      return {
+        ok: false,
+        unavailable: true,
+        error: err instanceof Error ? err.message : 'Служба isiSecService недоступна для отката баз',
       };
     }
   });

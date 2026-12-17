@@ -33,7 +33,7 @@
    - Выполняется обратное чтение с диска и полная проверка `validate_and_compile_bundle`:
      - разбор JSON-структуры `SignatureBundle` и сверка `version` / `sequence` с подписанным манифестом;
      - валидация каждого SHA-256 хеша (64 hex-символа), семейства и уровня критичности в `Sha256Database::from_entries`;
-     - парсинг `.yar` текста (`parse_yara_text_rules`) и компиляция правил (`YaraEngine::try_compile`).
+     - полная компиляция структурированных правил `yara_rules` и полного `.yar` исходника `yara_source` через движок VirusTotal **YARA-X** (`YaraEngine::compile_bundle`).
    - При **любой** ошибке разбора или компиляции временный каталог `stage_<uuid>` удаляется, а каталог `active/` остаётся нетронутым.
 6. **Атомарная подмена каталогов и сохранение отката**:
    - Текущий `<db_root>/active/` переносится в `<db_root>/previous/`.

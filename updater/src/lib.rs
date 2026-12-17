@@ -2,7 +2,7 @@ pub mod mock_server;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use isisec_engine::sha256_db::{Sha256Database, ThreatHashEntry};
-use isisec_engine::yara_engine::{parse_yara_text_rules, YaraEngine, YaraRule};
+use isisec_engine::yara_engine::{YaraEngine, YaraRule};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use sha2::{Digest, Sha256};
@@ -395,17 +395,49 @@ pub fn validate_and_compile_bundle(
     let sha256_db = Sha256Database::from_entries(bundle.version.clone(), bundle.sha256_entries.clone())
         .map_err(UpdateError::InvalidBundle)?;
 
-    let mut combined_rules = bundle.yara_rules.clone();
-    if let Some(yara_text) = bundle.yara_source.as_deref() {
-        if !yara_text.trim().is_empty() {
-            let mut parsed = parse_yara_text_rules(yara_text).map_err(UpdateError::InvalidBundle)?;
-            combined_rules.append(&mut parsed);
-        }
-    }
-
-    let yara = YaraEngine::try_compile(combined_rules).map_err(UpdateError::InvalidBundle)?;
+    let yara = YaraEngine::compile_bundle(
+        bundle.yara_rules.clone(),
+        bundle.yara_source.as_deref(),
+    )
+    .map_err(UpdateError::InvalidBundle)?;
 
     Ok((bundle, sha256_db, yara))
+}
+
+/// Прогоняет скомпилированный движок YARA-X на контрольном корпусе безвредных файлов
+/// (пустой файл, JSON, чистые скрипты PowerShell/BAT, легитимный PE64-заголовок) до публикации или в CI.
+pub fn verify_no_false_positives_on_clean_corpus(yara: &YaraEngine) -> Result<(), UpdateError> {
+    let mut benign_pe = vec![0u8; 256];
+    benign_pe[0..8].copy_from_slice(&[0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]);
+    benign_pe[0x3C..0x40].copy_from_slice(&(0x80u32.to_le_bytes()));
+    let dos_msg = b"This program cannot be run in DOS mode\r\n$";
+    benign_pe[0x4E..0x4E + dos_msg.len()].copy_from_slice(dos_msg);
+    benign_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    benign_pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    benign_pe[0x94..0x96].copy_from_slice(&0x00F0u16.to_le_bytes());
+    benign_pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+    benign_pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+
+    let corpus: [(&str, &[u8]); 5] = [
+        ("empty.txt", b""),
+        ("config.json", br#"{"service":"isiSec","mode":"balanced"}"#),
+        ("maintenance.ps1", b"powershell.exe -NoProfile -Command \"Get-ChildItem\""),
+        ("readme.txt", b"Clean administrator release notes for Windows 11."),
+        ("benign_app.exe", benign_pe.as_slice()),
+    ];
+
+    for (sample_name, bytes) in corpus {
+        let hits = yara.scan_bytes(bytes);
+        if !hits.is_empty() {
+            let names: Vec<String> = hits.into_iter().map(|m| m.rule_name).collect();
+            return Err(UpdateError::InvalidBundle(format!(
+                "Ложное срабатывание правил YARA-X ({}) на чистом эталоне '{}'",
+                names.join(", "),
+                sample_name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn active_dir(db_root: &Path) -> PathBuf {

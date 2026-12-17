@@ -47,6 +47,15 @@ interface SettingsViewProps {
   lastDbUpdate?: string;
   isUpdatingDb?: boolean;
   onCheckUpdatesNow?: () => void;
+  isDemoMode?: boolean;
+  yaraEngineName?: string;
+  yaraRulesCount?: number;
+  sha256SignaturesCount?: number;
+  signatureSequence?: number;
+  signatureFeedConfigured?: boolean | null;
+  signatureUpdateError?: string | null;
+  isRollingBackDb?: boolean;
+  onRollbackDb?: () => void;
   quarantineCount?: number;
   expiredQuarantineCount?: number;
   lastQuarantinePurgeCheck?: string | null;
@@ -86,10 +95,19 @@ export function SettingsView({
   onChangeTheme,
   onUpdateSettings,
   onRunScheduledNow,
-  dbVersion = '2026.12.01-01',
-  lastDbUpdate = '01.12.2026, 08:15',
+  dbVersion = 'DEMO',
+  lastDbUpdate = 'Нет данных',
   isUpdatingDb = false,
   onCheckUpdatesNow,
+  isDemoMode = false,
+  yaraEngineName = 'YARA-X',
+  yaraRulesCount,
+  sha256SignaturesCount,
+  signatureSequence,
+  signatureFeedConfigured = null,
+  signatureUpdateError = null,
+  isRollingBackDb = false,
+  onRollbackDb,
   quarantineCount = 0,
   expiredQuarantineCount = 0,
   lastQuarantinePurgeCheck = null,
@@ -527,29 +545,69 @@ export function SettingsView({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="space-y-1">
             <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              Обновление баз сигнатур (SHA-256 и YARA)
+              Обновление баз сигнатур (SHA-256 и {yaraEngineName})
             </h3>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              <span>Текущая версия: {dbVersion}</span>
+              <span>Версия: {dbVersion}</span>
+              {signatureSequence !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>seq={signatureSequence}</span>
+                </>
+              )}
+              {sha256SignaturesCount !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>SHA-256: {sha256SignaturesCount}</span>
+                </>
+              )}
+              {yaraRulesCount !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{yaraEngineName}: {yaraRulesCount} правил</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
-              <span>Последнее обновление: {lastDbUpdate}</span>
+              <span>Проверка: {lastDbUpdate}</span>
               <span aria-hidden="true">·</span>
-              <span>Проверка подписи: Ed25519</span>
+              <span>Подпись: Ed25519</span>
             </div>
           </div>
 
-          {onCheckUpdatesNow && (
-            <button
-              type="button"
-              disabled={isUpdatingDb}
-              onClick={onCheckUpdatesNow}
-              className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isUpdatingDb ? 'animate-spin' : ''}`} />
-              <span>{isUpdatingDb ? 'Проверка баз...' : 'Проверить обновления'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onRollbackDb && (
+              <button
+                type="button"
+                disabled={isDemoMode || isRollingBackDb || isUpdatingDb}
+                onClick={onRollbackDb}
+                className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                {isRollingBackDb ? 'Откат...' : 'Откатить к предыдущей'}
+              </button>
+            )}
+            {onCheckUpdatesNow && (
+              <button
+                type="button"
+                disabled={isUpdatingDb}
+                onClick={onCheckUpdatesNow}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isUpdatingDb ? 'animate-spin' : ''}`} />
+                <span>{isUpdatingDb ? 'Проверка баз...' : 'Проверить обновления'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {(isDemoMode || signatureUpdateError || signatureFeedConfigured === false) && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+            {isDemoMode
+              ? 'DEMO: в браузерном предпросмотре служба isiSecService не запущена — загрузка и Ed25519-проверка обновлений недоступны. Сведения о лицензированных источниках правил: rules/RULE_SOURCES.md.'
+              : signatureUpdateError
+                ? `Ошибка обновления: ${signatureUpdateError}`
+                : 'Удалённый URL обновлений (ISISEC_UPDATE_MANIFEST_URL) не настроен — активен локальный проверенный набор правил YARA-X.'}
+          </div>
+        )}
 
         <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800">
           <label className="flex items-start justify-between gap-4 cursor-pointer">

@@ -55,6 +55,9 @@ import { resolveThemeForTime, shouldTriggerScheduledScan } from './utils/schedul
 import { playAlertSound } from './utils/soundAlerts';
 import {
   checkSignatureUpdatesInBackground,
+  fetchServiceSignatureStatus,
+  hasUpdaterServiceBridge,
+  rollbackSignatureDatabase,
   syncAutoUpdatePreference,
 } from './utils/updaterClient';
 import {
@@ -209,15 +212,23 @@ export default function App() {
     setSystemEvents((prev) => [newEvent, ...prev].slice(0, 50));
   };
 
-  const [dbVersion, setDbVersion] = useState('2026.12.01-01');
+  const [dbVersion, setDbVersion] = useState(() =>
+    hasDesktopServiceBridge() ? 'Ожидание службы...' : 'DEMO · Встроенная YARA-X',
+  );
   const dbVersionRef = useRef(dbVersion);
   dbVersionRef.current = dbVersion;
-  const [lastDbUpdate, setLastDbUpdate] = useState('01.12.2026, 08:15');
+  const [lastDbUpdate, setLastDbUpdate] = useState(() =>
+    hasDesktopServiceBridge() ? 'Ожидание проверки' : 'Нет связи (DEMO)',
+  );
   const [isUpdatingDb, setIsUpdatingDb] = useState(false);
-  const [signatureDownloadInfo, setSignatureDownloadInfo] = useState<{
-    signaturesAdded: number;
-    targetVersion: string;
-  } | null>(null);
+  const [isRollingBackDb, setIsRollingBackDb] = useState(false);
+  const [signatureStats, setSignatureStats] = useState<{
+    sequence?: number;
+    signaturesTotal?: number;
+    yaraRulesTotal?: number;
+    feedConfigured?: boolean | null;
+    error?: string | null;
+  }>({});
   const didInitialBgCheckRef = useRef(false);
   const [lastQuarantinePurgeCheck, setLastQuarantinePurgeCheck] = useState<string | null>(null);
   const [isCheckingQuarantineRetention, setIsCheckingQuarantineRetention] = useState(false);
@@ -347,6 +358,26 @@ export default function App() {
     void fetchTamperStatus().then((st) => {
       if (!cancelled) setTamperStatus(st);
     });
+    if (hasUpdaterServiceBridge()) {
+      void fetchServiceSignatureStatus().then((sig) => {
+        if (cancelled) return;
+        if (sig.ok) {
+          if (sig.dbVersion) setDbVersion(sig.dbVersion);
+          setSignatureStats((prev) => ({
+            ...prev,
+            sequence: sig.sequence,
+            signaturesTotal: sig.signaturesTotal,
+            yaraRulesTotal: sig.yaraRulesTotal,
+            error: null,
+          }));
+        } else {
+          setSignatureStats((prev) => ({
+            ...prev,
+            error: sig.error ?? 'Служба сигнатур недоступна.',
+          }));
+        }
+      });
+    }
     const timer = window.setInterval(() => {
       void fetchTamperStatus().then((st) => {
         if (!cancelled) setTamperStatus(st);
@@ -799,45 +830,99 @@ export default function App() {
   const handleUpdateDatabases = async (
     reason: 'manual' | 'auto-activate' | 'background' = 'manual',
   ) => {
-    const currentVer = dbVersionRef.current;
+    const currentVer = /^\d{4}\.\d{2}\.\d{2}-\d{1,4}$/.test(dbVersionRef.current)
+      ? dbVersionRef.current
+      : '2026.12.01-01';
     setIsUpdatingDb(true);
     try {
       const result = await checkSignatureUpdatesInBackground(currentVer);
+      if (!result.ok) {
+        setSignatureStats((prev) => ({
+          ...prev,
+          error: result.error ?? 'Не удалось проверить обновления сигнатур.',
+        }));
+        if (reason === 'manual') {
+          notifyUser(
+            result.error ?? 'Проверка обновлений недоступна (служба не запущена).',
+            true,
+          );
+        }
+        return;
+      }
+
+      setSignatureStats({
+        sequence: result.sequence,
+        signaturesTotal: result.signaturesTotal,
+        yaraRulesTotal: result.yaraRulesTotal,
+        feedConfigured: result.feedConfigured ?? null,
+        error: null,
+      });
+      setLastDbUpdate(formatNow());
+
       if (result.updated && result.signatureVerified) {
-        setSignatureDownloadInfo({
-          signaturesAdded: result.signaturesAdded,
-          targetVersion: result.newVersion,
-        });
-        await new Promise((resolve) => window.setTimeout(resolve, 2800));
         setDbVersion(result.newVersion);
-        setLastDbUpdate(formatNow());
         pushSystemEvent({
           category: 'service',
           severity: 'info',
-          title: `Обновление баз сигнатур до ${result.newVersion} (+${result.signaturesAdded})`,
-          target: 'C:\\ProgramData\\isiSec\\Databases\\signatures.isdb',
+          title: `Обновление баз сигнатур до ${result.newVersion} (YARA-X: ${result.yaraRulesTotal ?? '—'})`,
+          target: 'C:\\ProgramData\\isiSec\\Databases\\active',
           processName: 'isiSecUpdater.exe',
           outcome: 'Изменено',
           targetSection: 'settings',
         });
         const prefix =
           reason === 'manual'
-            ? 'Базы SHA-256 и YARA-правила обновлены'
+            ? 'Базы SHA-256 и правила YARA-X обновлены'
             : 'Фоновое обновление: загружена новая версия баз';
         notifyUser(
-          `${prefix} до ${result.newVersion} (+${result.signaturesAdded} сигнатур, подпись Ed25519 подтверждена).`,
+          `${prefix} до ${result.newVersion} (SHA-256: ${result.signaturesTotal ?? '—'}, YARA-X: ${result.yaraRulesTotal ?? '—'}, Ed25519 подтверждена).`,
         );
       } else if (reason === 'manual') {
-        notifyUser(`Установлена актуальная версия баз (${currentVer}).`);
+        if (result.newVersion) {
+          setDbVersion(result.newVersion);
+        }
+        if (result.feedConfigured === false) {
+          notifyUser(
+            `Удалённый канал обновлений не настроен (ISISEC_UPDATE_MANIFEST_URL). Активна локальная база ${result.newVersion} (YARA-X: ${result.yaraRulesTotal ?? 0}).`,
+          );
+        } else {
+          notifyUser(`Установлена актуальная версия баз (${result.newVersion}).`);
+        }
       }
     } finally {
-      setSignatureDownloadInfo(null);
       setIsUpdatingDb(false);
     }
   };
 
+  const handleRollbackDatabases = async () => {
+    setIsRollingBackDb(true);
+    try {
+      const res = await rollbackSignatureDatabase();
+      if (!res.ok) {
+        notifyUser(res.error ?? 'Не удалось выполнить откат баз сигнатур.', true);
+        return;
+      }
+      if (res.newVersion) {
+        setDbVersion(res.newVersion);
+      }
+      setLastDbUpdate(formatNow());
+      setSignatureStats((prev) => ({
+        ...prev,
+        sequence: res.sequence ?? prev.sequence,
+        signaturesTotal: res.signaturesTotal ?? prev.signaturesTotal,
+        yaraRulesTotal: res.yaraRulesTotal ?? prev.yaraRulesTotal,
+        error: null,
+      }));
+      notifyUser(
+        `Выполнен откат баз сигнатур к версии ${res.newVersion ?? 'previous'} (YARA-X: ${res.yaraRulesTotal ?? '—'}).`,
+      );
+    } finally {
+      setIsRollingBackDb(false);
+    }
+  };
+
   useEffect(() => {
-    if (!settings.autoUpdateEnabled) return;
+    if (!settings.autoUpdateEnabled || !hasUpdaterServiceBridge()) return;
 
     let startupTimer: number | undefined;
     if (!didInitialBgCheckRef.current) {
@@ -1945,9 +2030,7 @@ export default function App() {
               />
               <CloudDownload className="w-4 h-4 signature-blink-blue shrink-0" />
               <span className="tabular-nums">
-                {signatureDownloadInfo
-                  ? `Новые сигнатуры (+${signatureDownloadInfo.signaturesAdded}): загрузка ${signatureDownloadInfo.targetVersion}...`
-                  : 'Проверка новых сигнатур баз...'}
+                Проверка подписанных баз (Ed25519 + YARA-X)...
               </span>
             </button>
           ) : (
@@ -2261,6 +2344,15 @@ export default function App() {
               lastDbUpdate={lastDbUpdate}
               isUpdatingDb={isUpdatingDb}
               onCheckUpdatesNow={() => void handleUpdateDatabases('manual')}
+              isDemoMode={isDemoMode}
+              yaraEngineName="YARA-X"
+              yaraRulesCount={signatureStats.yaraRulesTotal}
+              sha256SignaturesCount={signatureStats.signaturesTotal}
+              signatureSequence={signatureStats.sequence}
+              signatureFeedConfigured={signatureStats.feedConfigured}
+              signatureUpdateError={signatureStats.error}
+              isRollingBackDb={isRollingBackDb}
+              onRollbackDb={() => void handleRollbackDatabases()}
               quarantineCount={quarantineItems.length}
               expiredQuarantineCount={
                 findExpiredQuarantineItems(

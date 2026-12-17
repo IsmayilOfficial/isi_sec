@@ -48,10 +48,10 @@ jobs:
             service/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
-      - name: Validate and compile YARA & signature rules
+      - name: Validate and compile YARA-X rules (including clean-corpus FP check)
         run: cargo run --manifest-path updater/Cargo.toml -- validate-rules rules
 
-      - name: Run engine unit and heuristic tests
+      - name: Run engine unit, YARA-X and false-positive tests
         run: cargo test --manifest-path engine/Cargo.toml
 
       - name: Run signed updater tests (Ed25519, downgrade, staging, rollback)

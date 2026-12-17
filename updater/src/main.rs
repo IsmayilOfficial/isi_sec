@@ -1,7 +1,8 @@
-use isisec_engine::yara_engine::{parse_yara_text_rules, YaraEngine};
+use isisec_engine::yara_engine::YaraEngine;
 use isisec_updater::{
-    perform_signed_update, rollback_to_previous, validate_and_compile_bundle, SignatureBundle,
-    TrustedKeySet, UpdateClientConfig, UpdateOutcome,
+    perform_signed_update, rollback_to_previous, validate_and_compile_bundle,
+    verify_no_false_positives_on_clean_corpus, SignatureBundle, TrustedKeySet, UpdateClientConfig,
+    UpdateOutcome,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,12 +47,12 @@ fn validate_rules_path(target: &Path) -> Result<usize, String> {
         if ext == "yar" || ext == "yara" {
             let text = fs::read_to_string(&file)
                 .map_err(|e| format!("Ошибка чтения {}: {}", file.display(), e))?;
-            let parsed = parse_yara_text_rules(&text)
-                .map_err(|e| format!("Ошибка парсинга {}: {}", file.display(), e))?;
-            let compiled = YaraEngine::try_compile(parsed)
-                .map_err(|e| format!("Ошибка компиляции {}: {}", file.display(), e))?;
+            let compiled = YaraEngine::from_yara_source(&text)
+                .map_err(|e| format!("Ошибка компиляции YARA-X {}: {}", file.display(), e))?;
+            verify_no_false_positives_on_clean_corpus(&compiled)
+                .map_err(|e| format!("Проверка ложных срабатываний {}: {}", file.display(), e))?;
             println!(
-                "[OK] YARA '{}' -> скомпилировано {} правил",
+                "[OK] YARA-X '{}' -> скомпилировано {} правил (FP-проверка пройдена)",
                 file.display(),
                 compiled.len()
             );
@@ -68,8 +69,10 @@ fn validate_rules_path(target: &Path) -> Result<usize, String> {
             let (_, db, yara) =
                 validate_and_compile_bundle(&bytes, &parsed.version, parsed.sequence)
                     .map_err(|e| format!("Ошибка валидации {}: {}", file.display(), e))?;
+            verify_no_false_positives_on_clean_corpus(&yara)
+                .map_err(|e| format!("Проверка ложных срабатываний {}: {}", file.display(), e))?;
             println!(
-                "[OK] Bundle '{}' (v{}, seq={}) -> SHA-256: {}, YARA: {}",
+                "[OK] Bundle '{}' (v{}, seq={}) -> SHA-256: {}, YARA-X: {} (FP-проверка пройдена)",
                 file.display(),
                 parsed.version,
                 parsed.sequence,

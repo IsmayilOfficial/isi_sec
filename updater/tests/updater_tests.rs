@@ -338,3 +338,69 @@ fn hot_reload_does_not_drop_inflight_scans() {
     assert_eq!(post_scan.detection_layer.as_deref(), Some("YARA"));
     assert_eq!(post_scan.threat_name.as_deref(), Some("ZeroDay_HotReload_Test"));
 }
+
+#[test]
+fn signed_update_supports_native_yarax_regex_and_pe_rules_without_false_positives() {
+    let tmp = TempDir::new().unwrap();
+    let db_root = tmp.path().join("databases");
+    let (sk1, pk1) = key_from_seed(0x55, "isisec-root-k1");
+    let keys = TrustedKeySet::with_primary(pk1.key_id.clone(), pk1.public_key_bytes);
+
+    let yara_source = r#"
+        import "pe"
+        rule Synthetic_YaraX_Script_Pattern {
+            meta:
+                author = "isiSec Test"
+                license = "Apache-2.0"
+                description = "Synthetic YARA-X regex rule inside signed update"
+                severity = "high"
+            strings:
+                $marker = /SYNTHETIC_YARAX_PAYLOAD_[0-9]{4}/i ascii
+            condition:
+                filesize < 1MB and not pe.is_pe and $marker
+        }
+    "#
+    .to_string();
+
+    let bundle = SignatureBundle {
+        version: "2026.12.10-02".into(),
+        sequence: 2,
+        sha256_entries: vec![ThreatHashEntry {
+            sha256_hex: "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".into(),
+            family: "EICAR-Test-File".into(),
+            severity: "critical".into(),
+        }],
+        yara_rules: Vec::new(),
+        yara_source: Some(yara_source),
+    };
+    let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+    let server = MockUpdateServer::start("{}".to_string(), Vec::new()).unwrap();
+    let manifest = sign_bundle_manifest(
+        &sk1,
+        "isisec-root-k1",
+        "2026.12.10-02",
+        2,
+        &bundle_bytes,
+        server.bundle_url(),
+    );
+    server.set_payload(serde_json::to_string(&manifest).unwrap(), bundle_bytes);
+
+    let cfg = UpdateClientConfig::for_local_test(server.manifest_url(), keys);
+    let outcome = perform_signed_update(&db_root, "2026.12.01-01", 1, &cfg).expect("yarax update");
+
+    let yara = match outcome {
+        UpdateOutcome::Updated { yara, meta, .. } => {
+            assert_eq!(meta.yara_rules_count, 1);
+            yara
+        }
+        other => panic!("Unexpected outcome: {:?}", other),
+    };
+
+    isisec_updater::verify_no_false_positives_on_clean_corpus(&yara)
+        .expect("signed YARA-X rules must not false-positive on clean corpus");
+
+    let hits = yara.scan_bytes(b"harmless prefix synthetic_yarax_payload_2026 suffix");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].rule_name, "Synthetic_YaraX_Script_Pattern");
+}
+
