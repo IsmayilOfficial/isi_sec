@@ -9,10 +9,9 @@ import { ScannerView } from './components/ScannerView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { SystemTrayOverlay } from './components/SystemTrayOverlay';
+import { TamperPinModal } from './components/TamperPinModal';
 import { WebProtectionView } from './components/WebProtectionView';
 import {
-  DEFAULT_SCAN_SCHEDULE,
-  DEFAULT_THEME_SCHEDULE,
   INITIAL_BEHAVIORAL_EVENTS,
   INITIAL_EXCLUSIONS,
   INITIAL_FIREWALL_RULES,
@@ -40,6 +39,21 @@ import {
   checkSignatureUpdatesInBackground,
   syncAutoUpdatePreference,
 } from './utils/updaterClient';
+import {
+  isProtectedSystemPath,
+  isValidQuarantineId,
+  sanitizeFirewallRulesFromStorage,
+  sanitizeQuarantineFromStorage,
+  sanitizeSettingsFromStorage,
+  sanitizeTrustedCertsFromStorage,
+  scrubSensitiveTamperKeysFromStorage,
+} from './utils/storageSecurity';
+import {
+  authorizeProtectedOperation,
+  configureTamperPin,
+  fetchTamperStatus,
+  setTamperProtectionEnabled,
+} from './utils/tamperProtection';
 import type {
   AppSettings,
   AppTheme,
@@ -55,6 +69,9 @@ import type {
   ScanHistoryEntry,
   SmartThresholdAlertPayload,
   SystemLogEvent,
+  TamperActionDescriptor,
+  TamperOperationResult,
+  TamperStatus,
   TrayNotificationToast,
   TrustedApp,
   TrustedPkiCertificate,
@@ -99,36 +116,7 @@ export default function App() {
     try {
       const saved = localStorage.getItem('isisec_settings');
       if (!saved) return INITIAL_SETTINGS;
-      const parsed = JSON.parse(saved);
-      const migratedSchedule = parsed.scanSchedule
-        ? { ...DEFAULT_SCAN_SCHEDULE, ...parsed.scanSchedule }
-        : {
-            ...DEFAULT_SCAN_SCHEDULE,
-            enabled:
-              typeof parsed.scheduleEnabled === 'boolean'
-                ? parsed.scheduleEnabled
-                : DEFAULT_SCAN_SCHEDULE.enabled,
-            frequency:
-              parsed.scheduleFrequency === 'weekly' || parsed.scheduleFrequency === 'daily'
-                ? parsed.scheduleFrequency
-                : DEFAULT_SCAN_SCHEDULE.frequency,
-            time:
-              typeof parsed.scheduleTime === 'string'
-                ? parsed.scheduleTime
-                : DEFAULT_SCAN_SCHEDULE.time,
-          };
-      const migratedThemeSchedule = {
-        ...DEFAULT_THEME_SCHEDULE,
-        ...(parsed.themeSchedule || {}),
-      };
-      const migratedThemeMode = parsed.themeMode === 'schedule' ? 'schedule' : 'manual';
-      return {
-        ...INITIAL_SETTINGS,
-        ...parsed,
-        scanSchedule: migratedSchedule,
-        themeMode: migratedThemeMode,
-        themeSchedule: migratedThemeSchedule,
-      };
+      return sanitizeSettingsFromStorage(JSON.parse(saved), INITIAL_SETTINGS);
     } catch {
       return INITIAL_SETTINGS;
     }
@@ -147,7 +135,9 @@ export default function App() {
   const [quarantineItems, setQuarantineItems] = useState<QuarantineItem[]>(() => {
     try {
       const saved = localStorage.getItem('isisec_quarantine');
-      return saved ? JSON.parse(saved) : INITIAL_QUARANTINE;
+      return saved
+        ? sanitizeQuarantineFromStorage(JSON.parse(saved), INITIAL_QUARANTINE)
+        : INITIAL_QUARANTINE;
     } catch {
       return INITIAL_QUARANTINE;
     }
@@ -169,7 +159,9 @@ export default function App() {
   const [trustedCertificates, setTrustedCertificates] = useState<TrustedPkiCertificate[]>(() => {
     try {
       const saved = localStorage.getItem('isisec_trusted_certs');
-      return saved ? JSON.parse(saved) : INITIAL_TRUSTED_CERTIFICATES;
+      return saved
+        ? sanitizeTrustedCertsFromStorage(JSON.parse(saved), INITIAL_TRUSTED_CERTIFICATES)
+        : INITIAL_TRUSTED_CERTIFICATES;
     } catch {
       return INITIAL_TRUSTED_CERTIFICATES;
     }
@@ -177,7 +169,9 @@ export default function App() {
   const [firewallRules, setFirewallRules] = useState<FirewallAppRule[]>(() => {
     try {
       const saved = localStorage.getItem('isisec_firewall_rules');
-      return saved ? JSON.parse(saved) : INITIAL_FIREWALL_RULES;
+      return saved
+        ? sanitizeFirewallRulesFromStorage(JSON.parse(saved), INITIAL_FIREWALL_RULES)
+        : INITIAL_FIREWALL_RULES;
     } catch {
       return INITIAL_FIREWALL_RULES;
     }
@@ -210,6 +204,59 @@ export default function App() {
   const trayToastTimerRef = useRef<number | null>(null);
   const [isMinimizedToTray, setIsMinimizedToTray] = useState(false);
   const [trayMenuOpen, setTrayMenuOpen] = useState(false);
+
+  const [tamperStatus, setTamperStatus] = useState<TamperStatus>({
+    configured: false,
+    enabled: false,
+    lockedOut: false,
+    lockoutRemainingSecs: 0,
+    failedAttempts: 0,
+    freeAttemptsRemaining: 3,
+    nextBackoffSecs: 0,
+    kdf: 'Argon2id',
+    storage: 'SQLite',
+    source: 'memory-preview',
+  });
+  const tamperStatusRef = useRef<TamperStatus>(tamperStatus);
+  tamperStatusRef.current = tamperStatus;
+
+  const [pendingTamperOp, setPendingTamperOp] = useState<{
+    descriptor: TamperActionDescriptor;
+    executeWithPin: (pin?: string) => Promise<TamperOperationResult>;
+  } | null>(null);
+  const [tamperModalError, setTamperModalError] = useState<string | null>(null);
+  const [isTamperSubmitting, setIsTamperSubmitting] = useState(false);
+
+  useEffect(() => {
+    scrubSensitiveTamperKeysFromStorage();
+    let cancelled = false;
+    void fetchTamperStatus().then((st) => {
+      if (!cancelled) setTamperStatus(st);
+    });
+    const timer = window.setInterval(() => {
+      void fetchTamperStatus().then((st) => {
+        if (!cancelled) setTamperStatus(st);
+      });
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tamperStatus.lockedOut || tamperStatus.lockoutRemainingSecs <= 0) return;
+    const tick = window.setInterval(() => {
+      setTamperStatus((prev) => {
+        if (!prev.lockedOut || prev.lockoutRemainingSecs <= 1) {
+          void fetchTamperStatus().then(setTamperStatus);
+          return { ...prev, lockedOut: false, lockoutRemainingSecs: 0 };
+        }
+        return { ...prev, lockoutRemainingSecs: prev.lockoutRemainingSecs - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [tamperStatus.lockedOut, tamperStatus.lockoutRemainingSecs]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -326,6 +373,8 @@ export default function App() {
     };
   }, []);
 
+  const toggleSettingRef = useRef<(key: keyof AppSettings) => void>(() => {});
+
   useEffect(() => {
     const bridge = (window as unknown as {
       isiSecBridge?: {
@@ -339,8 +388,16 @@ export default function App() {
       if (action.type === 'navigate' && action.section) {
         setIsMinimizedToTray(false);
         setActiveSection(action.section as NavSection);
+      } else if (action.type === 'request-toggle-shield' && action.key) {
+        setIsMinimizedToTray(false);
+        toggleSettingRef.current(action.key as keyof AppSettings);
       } else if (action.type === 'toggle-setting' && action.key) {
-        setSettings((prev) => ({ ...prev, [action.key!]: Boolean(action.value) }));
+        if (action.key === 'gamingDndMode') {
+          setSettings((prev) => ({ ...prev, gamingDndMode: Boolean(action.value) }));
+        } else {
+          setIsMinimizedToTray(false);
+          toggleSettingRef.current(action.key as keyof AppSettings);
+        }
       } else if (action.type === 'update-databases') {
         void handleUpdateDatabases('manual');
       }
@@ -427,33 +484,182 @@ export default function App() {
     );
   };
 
-  const handleToggleSetting = (key: keyof AppSettings) => {
-    const currentVal = settings[key];
-    if (typeof currentVal === 'boolean') {
-      const nextVal = !currentVal;
-      if (
-        key === 'realtimeFsGuard' ||
-        key === 'behavioralMonitor' ||
-        key === 'ransomwareFolderShield' ||
-        key === 'selfProtectionLocked'
-      ) {
-        const labels: Record<string, string> = {
-          realtimeFsGuard: 'Файловый экран в реальном времени',
-          behavioralMonitor: 'Поведенческий монитор и откат',
-          ransomwareFolderShield: 'Защита папок от вымогателей',
-          selfProtectionLocked: 'Самозащита службы DACL',
-        };
+  const SHIELD_META: Partial<
+    Record<
+      keyof AppSettings,
+      { shieldId: string; label: string; targetSection: NavSection }
+    >
+  > = {
+    realtimeFsGuard: {
+      shieldId: 'realtime_fs_guard',
+      label: 'Файловый экран в реальном времени',
+      targetSection: 'overview',
+    },
+    behavioralMonitor: {
+      shieldId: 'behavioral_monitor',
+      label: 'Поведенческий монитор и откат',
+      targetSection: 'realtime',
+    },
+    ransomwareFolderShield: {
+      shieldId: 'ransomware_folder_shield',
+      label: 'Защита папок от вымогателей',
+      targetSection: 'realtime',
+    },
+    webExtensionShield: {
+      shieldId: 'web_extension_shield',
+      label: 'Веб-экран и блокировка фишинга',
+      targetSection: 'web',
+    },
+    selfProtectionLocked: {
+      shieldId: 'self_protection_locked',
+      label: 'Самозащита службы DACL',
+      targetSection: 'settings',
+    },
+  };
+
+  const EXCLUSION_KIND_WIRE: Record<ExclusionEntry['kind'], 'path' | 'sha256' | 'extension'> = {
+    Путь: 'path',
+    'SHA-256': 'sha256',
+    Расширение: 'extension',
+  };
+
+  const executeTamperGated = async (
+    descriptor: TamperActionDescriptor,
+    executeWithPin: (pin?: string) => Promise<TamperOperationResult>,
+  ) => {
+    const latestStatus = await fetchTamperStatus();
+    setTamperStatus(latestStatus);
+    if (latestStatus.enabled || latestStatus.lockedOut) {
+      setTamperModalError(null);
+      setPendingTamperOp({ descriptor, executeWithPin });
+      if (latestStatus.lockedOut) {
         pushSystemEvent({
-          category: 'service',
-          severity: nextVal ? 'info' : 'critical',
-          title: `${labels[key]}: ${nextVal ? 'включён' : 'приостановлен пользователем'}`,
-          target: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\isiSecService',
-          processName: 'isiSec.exe',
-          outcome: 'Изменено',
-          targetSection: 'overview',
+          category: descriptor.category,
+          severity: 'critical',
+          title: `Отклонено (блокировка Tamper PIN): ${descriptor.title}`,
+          target: descriptor.target,
+          processName: 'isiSecService.exe',
+          outcome: 'Заблокировано',
+          targetSection: descriptor.targetSection ?? 'settings',
         });
       }
+      return;
     }
+
+    const res = await executeWithPin(undefined);
+    if (res.status) {
+      setTamperStatus(res.status);
+    }
+    if (!res.ok) {
+      if (res.code === 'PIN_REQUIRED' || res.code === 'TAMPER_LOCKED') {
+        const refreshed = res.status ?? (await fetchTamperStatus());
+        setTamperStatus(refreshed);
+        setTamperModalError(res.message || null);
+        setPendingTamperOp({ descriptor, executeWithPin });
+        return;
+      }
+      notifyUser(res.message || 'Операция отклонена службой исиSec.', true);
+    }
+  };
+
+  const handleTamperPinSubmit = async (pin: string) => {
+    if (!pendingTamperOp) return;
+    setIsTamperSubmitting(true);
+    setTamperModalError(null);
+    try {
+      const res = await pendingTamperOp.executeWithPin(pin);
+      const updatedStatus = res.status ?? (await fetchTamperStatus());
+      setTamperStatus(updatedStatus);
+
+      if (res.ok) {
+        setPendingTamperOp(null);
+        setTamperModalError(null);
+        return;
+      }
+
+      const desc = pendingTamperOp.descriptor;
+      pushSystemEvent({
+        category: desc.category,
+        severity: 'critical',
+        title:
+          res.code === 'TAMPER_LOCKED'
+            ? `Блокировка ввода Tamper PIN (${updatedStatus.lockoutRemainingSecs}с): ${desc.title}`
+            : `Неверный PIN-код защиты от изменений: ${desc.title}`,
+        target: desc.target,
+        processName: 'isiSecService.exe',
+        outcome: 'Заблокировано',
+        targetSection: desc.targetSection ?? 'settings',
+      });
+      setTamperModalError(
+        res.message || 'Введён неверный PIN-код защиты от изменений.',
+      );
+    } finally {
+      setIsTamperSubmitting(false);
+    }
+  };
+
+  const handleToggleSetting = (key: keyof AppSettings) => {
+    const currentVal = settings[key];
+    if (typeof currentVal !== 'boolean') return;
+    const nextVal = !currentVal;
+    const shieldMeta = SHIELD_META[key];
+
+    if (shieldMeta) {
+      if (!nextVal) {
+        void executeTamperGated(
+          {
+            title: `Отключение модуля: ${shieldMeta.label}`,
+            description:
+              'Для приостановки защитного экрана требуется подтверждение PIN-кодом администратора в системной службе.',
+            target: `HKLM\\SYSTEM\\CurrentControlSet\\Services\\isiSecService (${shieldMeta.shieldId})`,
+            category: 'service',
+            targetSection: shieldMeta.targetSection,
+          },
+          async (pin) => {
+            const res = await authorizeProtectedOperation('shield', pin, (bridge) =>
+              bridge.setShieldState?.(shieldMeta.shieldId, false, pin) ?? Promise.resolve(undefined),
+            );
+            if (res.ok) {
+              setSettings((prev) => ({ ...prev, [key]: false }));
+              pushSystemEvent({
+                category: 'service',
+                severity: 'critical',
+                title: `${shieldMeta.label}: приостановлен пользователем`,
+                target: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\isiSecService',
+                processName: 'isiSec.exe',
+                outcome: 'Изменено',
+                targetSection: shieldMeta.targetSection,
+              });
+              notifyUser(`Модуль «${shieldMeta.label}» отключён.`, true);
+            }
+            return res;
+          },
+        );
+        return;
+      }
+
+      // Включение защитного модуля выполняется немедленно и синхронизируется со службой
+      void authorizeProtectedOperation('shield', undefined, (bridge) =>
+        bridge.setShieldState?.(shieldMeta.shieldId, true) ?? Promise.resolve(undefined),
+      ).then((res) => {
+        if (res.ok) {
+          setSettings((prev) => ({ ...prev, [key]: true }));
+          pushSystemEvent({
+            category: 'service',
+            severity: 'info',
+            title: `${shieldMeta.label}: включён`,
+            target: 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\isiSecService',
+            processName: 'isiSec.exe',
+            outcome: 'Изменено',
+            targetSection: shieldMeta.targetSection,
+          });
+        } else {
+          notifyUser(res.message || 'Не удалось включить защитный модуль.', true);
+        }
+      });
+      return;
+    }
+
     setSettings((prev) => {
       const current = prev[key];
       if (typeof current === 'boolean') {
@@ -462,6 +668,7 @@ export default function App() {
       return prev;
     });
   };
+  toggleSettingRef.current = handleToggleSetting;
 
   const handleUpdateDatabases = async (
     reason: 'manual' | 'auto-activate' | 'background' = 'manual',
@@ -622,33 +829,73 @@ export default function App() {
 
   const handleRestoreQuarantine = (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
-    if (!target) return;
-    setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
-    setQuarantineLogs((prev) => [
+    if (!target || !isValidQuarantineId(target.id)) return;
+    if (isProtectedSystemPath(target.originalPath)) {
+      pushSystemEvent({
+        category: 'file-access',
+        severity: 'critical',
+        title: 'Восстановление в защищённую системную директорию заблокировано',
+        target: target.originalPath,
+        processName: 'isiSecService.exe',
+        outcome: 'Заблокировано',
+        targetSection: 'quarantine',
+      });
+      notifyUser(
+        `Восстановление «${target.fileName}» отклонено: путь «${target.originalPath}» относится к защищённым системным директориям.`,
+        true,
+      );
+      return;
+    }
+
+    void executeTamperGated(
       {
-        id: `ql-${Date.now()}`,
-        timestamp: formatNow(),
-        action: 'Восстановление',
-        fileName: target.fileName,
-        details: `Восстановлен в ${target.originalPath}`,
+        title: `Восстановление из карантина: ${target.fileName}`,
+        description:
+          'Расшифровка и возврат потенциально опасного файла на диск требуют подтверждения PIN-кодом защиты от изменений.',
+        target: target.originalPath,
+        category: 'file-access',
+        targetSection: 'quarantine',
       },
-      ...prev,
-    ]);
-    pushSystemEvent({
-      category: 'file-access',
-      severity: 'warning',
-      title: `Восстановление изолированного файла из карантина`,
-      target: target.originalPath,
-      processName: 'isiSecService.exe',
-      outcome: 'Разрешено',
-      targetSection: 'quarantine',
-    });
-    notifyUser(`Файл «${target.fileName}» расшифрован и восстановлен.`);
+      async (pin) => {
+        const res = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
+          bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
+          setQuarantineLogs((prev) => [
+            {
+              id: `ql-${Date.now()}`,
+              timestamp: formatNow(),
+              action: 'Восстановление',
+              fileName: target.fileName,
+              details: `Восстановлен в ${target.originalPath}`,
+            },
+            ...prev,
+          ]);
+          pushSystemEvent({
+            category: 'file-access',
+            severity: 'warning',
+            title: 'Восстановление изолированного файла из карантина',
+            target: target.originalPath,
+            processName: 'isiSecService.exe',
+            outcome: 'Разрешено',
+            targetSection: 'quarantine',
+          });
+          notifyUser(`Файл «${target.fileName}» расшифрован и восстановлен.`);
+        }
+        return res;
+      },
+    );
   };
 
   const handleDeleteQuarantine = (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
-    if (!target) return;
+    if (!target || !isValidQuarantineId(target.id)) return;
+    const bridge = (window as unknown as {
+      isiSecBridge?: { deleteQuarantine?: (itemId: string) => Promise<unknown> };
+    }).isiSecBridge;
+    void bridge?.deleteQuarantine?.(id);
+
     setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
     setQuarantineLogs((prev) => [
       {
@@ -698,34 +945,79 @@ export default function App() {
 
   const handleRestoreAndExcludeQuarantine = (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
-    if (!target) return;
-    setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
-    setExclusions((prev) => {
-      if (prev.some((e) => e.value.toLowerCase() === target.sha256.toLowerCase())) {
-        return prev;
-      }
-      return [
-        {
-          id: `ex-${Date.now()}`,
-          kind: 'SHA-256',
-          value: target.sha256,
-          addedAt: formatNow(),
-        },
-        ...prev,
-      ];
-    });
-    setQuarantineLogs((prev) => [
+    if (!target || !isValidQuarantineId(target.id)) return;
+    if (isProtectedSystemPath(target.originalPath)) {
+      notifyUser(
+        `Восстановление и исключение «${target.fileName}» отклонено: защищённый системный путь.`,
+        true,
+      );
+      return;
+    }
+
+    void executeTamperGated(
       {
-        id: `ql-${Date.now()}`,
-        timestamp: formatNow(),
-        action: 'Восстановление',
-        fileName: target.fileName,
-        details: `Восстановлен в ${target.originalPath}; SHA-256 добавлен в исключения как ложноположительное`,
+        title: `Восстановление и добавление в исключения: ${target.fileName}`,
+        description:
+          'Возврат файла на диск и занесение его SHA-256 в исключения требуют подтверждения PIN-кодом.',
+        target: target.originalPath,
+        category: 'file-access',
+        targetSection: 'quarantine',
       },
-      ...prev,
-    ]);
-    notifyUser(
-      `Файл «${target.fileName}» восстановлен, а его SHA-256 добавлен в исключения.`,
+      async (pin) => {
+        const resRestore = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
+          bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
+        );
+        if (!resRestore.ok) return resRestore;
+
+        const resExcl = await authorizeProtectedOperation('exclusion', pin, (bridge) =>
+          bridge.manageExclusion?.({
+            action: 'add',
+            kind: 'sha256',
+            value: target.sha256,
+            pin,
+          }) ?? Promise.resolve(undefined),
+        );
+        if (!resExcl.ok) return resExcl;
+
+        setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
+        setExclusions((prev) => {
+          if (prev.some((e) => e.value.toLowerCase() === target.sha256.toLowerCase())) {
+            return prev;
+          }
+          return [
+            {
+              id: `ex-${Date.now()}`,
+              kind: 'SHA-256',
+              value: target.sha256,
+              addedAt: formatNow(),
+            },
+            ...prev,
+          ];
+        });
+        setQuarantineLogs((prev) => [
+          {
+            id: `ql-${Date.now()}`,
+            timestamp: formatNow(),
+            action: 'Восстановление',
+            fileName: target.fileName,
+            details: `Восстановлен в ${target.originalPath}; SHA-256 добавлен в исключения как ложноположительное`,
+          },
+          ...prev,
+        ]);
+        pushSystemEvent({
+          category: 'file-access',
+          severity: 'warning',
+          title: `Восстановление и исключение SHA-256 файла ${target.fileName}`,
+          target: target.originalPath,
+          processName: 'isiSecService.exe',
+          outcome: 'Разрешено',
+          targetSection: 'quarantine',
+        });
+        notifyUser(
+          `Файл «${target.fileName}» восстановлен, а его SHA-256 добавлен в исключения.`,
+        );
+        return resExcl;
+      },
     );
   };
 
@@ -734,6 +1026,7 @@ export default function App() {
     filesChecked: number,
     threatsFound: number,
     durationSec: number,
+    details?: Pick<ScanHistoryEntry, 'targetPath' | 'directoryFindings'>,
   ) => {
     setScanHistory((prev) => [
       {
@@ -744,6 +1037,8 @@ export default function App() {
         filesChecked,
         threatsFound,
         status: threatsFound > 0 ? 'Угрозы изолированы' : 'Завершено',
+        ...(details?.targetPath ? { targetPath: details.targetPath } : {}),
+        ...(details?.directoryFindings ? { directoryFindings: details.directoryFindings } : {}),
       },
       ...prev,
     ]);
@@ -800,79 +1095,345 @@ export default function App() {
     return { blocked: false };
   };
 
+  const handleAddExclusion = (kind: ExclusionEntry['kind'], value: string) => {
+    const cleanValue = value.trim();
+    if (!cleanValue) return;
+    const wireKind = EXCLUSION_KIND_WIRE[kind];
+
+    void executeTamperGated(
+      {
+        title: `Добавление исключения [${kind}]`,
+        description:
+          'Добавление пути, хеша или расширения в исключения сканера требует подтверждения PIN-кодом.',
+        target: cleanValue,
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await authorizeProtectedOperation('exclusion', pin, (bridge) =>
+          bridge.manageExclusion?.({ action: 'add', kind: wireKind, value: cleanValue, pin }) ??
+          Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          setExclusions((prev) => [
+            { id: `ex-${Date.now()}`, kind, value: cleanValue, addedAt: formatNow() },
+            ...prev,
+          ]);
+          pushSystemEvent({
+            category: 'service',
+            severity: 'warning',
+            title: `Добавлено исключение сканера [${kind}]`,
+            target: cleanValue,
+            processName: 'isiSecService.exe',
+            outcome: 'Изменено',
+            targetSection: 'settings',
+          });
+          notifyUser(`Добавлено в исключения: ${cleanValue}`);
+        }
+        return res;
+      },
+    );
+  };
+
+  const handleRemoveExclusion = (id: string) => {
+    const target = exclusions.find((e) => e.id === id);
+    if (!target) return;
+    const wireKind = EXCLUSION_KIND_WIRE[target.kind];
+
+    void executeTamperGated(
+      {
+        title: `Удаление исключения [${target.kind}]`,
+        description: 'Изменение списка исключений сканера защищено PIN-кодом.',
+        target: target.value,
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await authorizeProtectedOperation('exclusion', pin, (bridge) =>
+          bridge.manageExclusion?.({
+            action: 'remove',
+            kind: wireKind,
+            value: target.value,
+            pin,
+          }) ?? Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          setExclusions((prev) => prev.filter((e) => e.id !== id));
+          pushSystemEvent({
+            category: 'service',
+            severity: 'info',
+            title: `Удалено исключение сканера [${target.kind}]`,
+            target: target.value,
+            processName: 'isiSecService.exe',
+            outcome: 'Изменено',
+            targetSection: 'settings',
+          });
+          notifyUser(`Исключение удалено: ${target.value}`);
+        }
+        return res;
+      },
+    );
+  };
+
+  const parseFirewallRulePortProto = (portProtocol: string) => {
+    const upper = portProtocol.toUpperCase();
+    const protocol: 'tcp' | 'udp' | 'any' = upper.includes('UDP')
+      ? 'udp'
+      : upper.includes('TCP')
+        ? 'tcp'
+        : 'any';
+    const match = /\d+/.exec(upper);
+    const portNum = match ? Math.min(65535, Math.max(0, Number(match[0]))) : 0;
+    return { protocol, port: Number.isFinite(portNum) ? portNum : 0 };
+  };
+
   const handleToggleFirewallRule = (id: string) => {
     const target = firewallRules.find((r) => r.id === id);
     if (!target) return;
     const nextBlocked = !target.blockInbound;
-    setFirewallRules((prev) =>
-      prev.map((rule) =>
-        rule.id === id
-          ? {
-              ...rule,
-              blockInbound: nextBlocked,
-              lastActivity: nextBlocked ? formatNow() : 'Активно сейчас',
-            }
-          : rule,
-      ),
-    );
-    const bridge = (window as unknown as {
-      isiSecBridge?: {
-        setFirewallRule?: (processName: string, blockInbound: boolean) => Promise<void>;
-      };
-    }).isiSecBridge;
-    void bridge?.setFirewallRule?.(target.processName, nextBlocked);
-    pushSystemEvent({
-      category: 'service',
-      severity: nextBlocked ? 'info' : 'warning',
-      title: `Сетевой экран: входящие соединения для ${target.appName} ${
-        nextBlocked ? 'заблокированы' : 'разрешены'
-      }`,
-      target: target.exePath,
-      processName: target.processName,
-      outcome: nextBlocked ? 'Заблокировано' : 'Разрешено',
-      targetSection: 'settings',
-    });
-    notifyUser(
-      `Сетевой экран: входящие для «${target.appName}» ${
-        nextBlocked ? 'заблокированы' : 'разрешены'
-      }.`,
+    const { protocol, port } = parseFirewallRulePortProto(target.portProtocol);
+
+    void executeTamperGated(
+      {
+        title: `Изменение правила сетевого экрана: ${target.appName}`,
+        description: `Смена режима входящего трафика (${nextBlocked ? 'блокировка' : 'разрешение'}) требует PIN-кода.`,
+        target: target.exePath,
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await authorizeProtectedOperation('firewall', pin, (bridge) =>
+          bridge.manageFirewallRule?.({
+            action: 'toggle',
+            id: target.id,
+            name: target.appName,
+            direction: 'inbound',
+            protocol,
+            remoteHost: '*',
+            port,
+            ruleAction: nextBlocked ? 'block' : 'allow',
+            enabled: nextBlocked,
+            pin,
+          }) ?? Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          setFirewallRules((prev) =>
+            prev.map((rule) =>
+              rule.id === id
+                ? {
+                    ...rule,
+                    blockInbound: nextBlocked,
+                    lastActivity: nextBlocked ? formatNow() : 'Активно сейчас',
+                  }
+                : rule,
+            ),
+          );
+          pushSystemEvent({
+            category: 'service',
+            severity: nextBlocked ? 'info' : 'warning',
+            title: `Сетевой экран: входящие соединения для ${target.appName} ${
+              nextBlocked ? 'заблокированы' : 'разрешены'
+            }`,
+            target: target.exePath,
+            processName: target.processName,
+            outcome: nextBlocked ? 'Заблокировано' : 'Разрешено',
+            targetSection: 'settings',
+          });
+          notifyUser(
+            `Сетевой экран: входящие для «${target.appName}» ${
+              nextBlocked ? 'заблокированы' : 'разрешены'
+            }.`,
+          );
+        }
+        return res;
+      },
     );
   };
 
   const handleAddFirewallRule = (appName: string, exePath: string, portProtocol: string) => {
     const segments = exePath.split(/[/\\]/).filter(Boolean);
     const processName = segments[segments.length - 1] || 'app.exe';
-    const newRule: FirewallAppRule = {
-      id: `fw-${Date.now()}`,
-      appName,
-      exePath,
-      processName,
-      portProtocol,
-      activeInboundConnections: 1,
-      rxBytesPerSec: 12_400,
-      blockInbound: true,
-      lastActivity: formatNow(),
-      custom: true,
-    };
-    setFirewallRules((prev) => [newRule, ...prev]);
-    pushSystemEvent({
-      category: 'service',
-      severity: 'info',
-      title: `Сетевой экран: добавлена блокировка входящих для ${appName}`,
-      target: exePath,
-      processName,
-      outcome: 'Заблокировано',
-      targetSection: 'settings',
-    });
-    notifyUser(`Добавлено правило сетевого экрана: входящие для «${appName}» заблокированы.`);
+    const newId = `fw-${Date.now()}`;
+    const { protocol, port } = parseFirewallRulePortProto(portProtocol);
+
+    void executeTamperGated(
+      {
+        title: `Новое правило сетевого экрана: ${appName}`,
+        description: 'Добавление правила фильтрации сетевого экрана защищено PIN-кодом.',
+        target: exePath,
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await authorizeProtectedOperation('firewall', pin, (bridge) =>
+          bridge.manageFirewallRule?.({
+            action: 'add',
+            id: newId,
+            name: appName,
+            direction: 'inbound',
+            protocol,
+            remoteHost: '*',
+            port,
+            ruleAction: 'block',
+            enabled: true,
+            pin,
+          }) ?? Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          const newRule: FirewallAppRule = {
+            id: newId,
+            appName,
+            exePath,
+            processName,
+            portProtocol,
+            activeInboundConnections: 1,
+            rxBytesPerSec: 12_400,
+            blockInbound: true,
+            lastActivity: formatNow(),
+            custom: true,
+          };
+          setFirewallRules((prev) => [newRule, ...prev]);
+          pushSystemEvent({
+            category: 'service',
+            severity: 'info',
+            title: `Сетевой экран: добавлена блокировка входящих для ${appName}`,
+            target: exePath,
+            processName,
+            outcome: 'Заблокировано',
+            targetSection: 'settings',
+          });
+          notifyUser(
+            `Добавлено правило сетевого экрана: входящие для «${appName}» заблокированы.`,
+          );
+        }
+        return res;
+      },
+    );
   };
 
   const handleRemoveFirewallRule = (id: string) => {
     const target = firewallRules.find((r) => r.id === id);
-    setFirewallRules((prev) => prev.filter((r) => r.id !== id));
-    if (target) {
-      notifyUser(`Правило сетевого экрана для «${target.appName}» удалено.`);
+    if (!target) return;
+
+    void executeTamperGated(
+      {
+        title: `Удаление правила сетевого экрана: ${target.appName}`,
+        description: 'Удаление правила сетевого экрана требует подтверждения PIN-кодом.',
+        target: target.exePath,
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await authorizeProtectedOperation('firewall', pin, (bridge) =>
+          bridge.manageFirewallRule?.({
+            action: 'remove',
+            id: target.id,
+            enabled: false,
+            pin,
+          }) ?? Promise.resolve(undefined),
+        );
+        if (res.ok) {
+          setFirewallRules((prev) => prev.filter((r) => r.id !== id));
+          pushSystemEvent({
+            category: 'service',
+            severity: 'warning',
+            title: `Сетевой экран: удалено правило для ${target.appName}`,
+            target: target.exePath,
+            processName: target.processName,
+            outcome: 'Изменено',
+            targetSection: 'settings',
+          });
+          notifyUser(`Правило сетевого экрана для «${target.appName}» удалено.`);
+        }
+        return res;
+      },
+    );
+  };
+
+  const handleConfigureTamperPin = async (newPin: string, currentPin?: string) => {
+    const hadPin = tamperStatus.configured;
+    const res = await configureTamperPin(newPin, currentPin);
+    if (res.status) setTamperStatus(res.status);
+    if (res.ok) {
+      pushSystemEvent({
+        category: 'service',
+        severity: 'info',
+        title: hadPin
+          ? 'Обновлён PIN-код защиты от изменений (Argon2id)'
+          : 'Активирован PIN-код защиты от изменений (Argon2id + SQLite)',
+        target: 'SQLite/tamper_protection',
+        processName: 'isiSecService.exe',
+        outcome: 'Изменено',
+        targetSection: 'settings',
+      });
+      notifyUser(
+        hadPin
+          ? 'PIN-код защиты от несанкционированных изменений обновлён.'
+          : 'Защита от изменений (PIN + DACL) активирована.',
+      );
+    } else {
+      pushSystemEvent({
+        category: 'service',
+        severity: 'critical',
+        title: `Отклонена смена PIN-кода защиты от изменений (${res.code || 'ERROR'})`,
+        target: 'SQLite/tamper_protection',
+        processName: 'isiSecService.exe',
+        outcome: 'Заблокировано',
+        targetSection: 'settings',
+      });
     }
+    return res;
+  };
+
+  const handleToggleTamperEnabled = (nextEnabled: boolean) => {
+    if (nextEnabled) {
+      void setTamperProtectionEnabled(true).then((res) => {
+        if (res.status) setTamperStatus(res.status);
+        if (res.ok) {
+          pushSystemEvent({
+            category: 'service',
+            severity: 'info',
+            title: 'Защита от несанкционированных изменений включена',
+            target: 'SQLite/tamper_protection',
+            processName: 'isiSecService.exe',
+            outcome: 'Изменено',
+            targetSection: 'settings',
+          });
+          notifyUser('Защита от несанкционированных изменений включена.');
+        } else {
+          notifyUser(res.message || 'Не удалось включить защиту от изменений.', true);
+        }
+      });
+      return;
+    }
+
+    void executeTamperGated(
+      {
+        title: 'Приостановка защиты от изменений (Tamper Protection)',
+        description:
+          'Отключение проверки PIN-кода для критических настроек требует ввода действующего PIN-кода.',
+        target: 'SQLite/tamper_protection',
+        category: 'service',
+        targetSection: 'settings',
+      },
+      async (pin) => {
+        const res = await setTamperProtectionEnabled(false, pin);
+        if (res.status) setTamperStatus(res.status);
+        if (res.ok) {
+          pushSystemEvent({
+            category: 'service',
+            severity: 'critical',
+            title: 'Защита от несанкционированных изменений приостановлена по PIN-коду',
+            target: 'SQLite/tamper_protection',
+            processName: 'isiSecService.exe',
+            outcome: 'Изменено',
+            targetSection: 'settings',
+          });
+          notifyUser('Защита от изменений приостановлена.', true);
+        }
+        return res;
+      },
+    );
   };
 
   const handleMinimizeToTray = () => {
@@ -1041,27 +1602,41 @@ export default function App() {
 
   if (isMinimizedToTray) {
     return (
-      <SystemTrayOverlay
-        isMinimized={true}
-        trayMenuOpen={trayMenuOpen}
-        settings={settings}
-        dbVersion={dbVersion}
-        quarantineCount={quarantineItems.length}
-        trayNotification={trayToast}
-        onDismissTrayNotification={() => setTrayToast(null)}
-        onRestoreWindow={() => {
-          setIsMinimizedToTray(false);
-          setTrayMenuOpen(false);
-        }}
-        onToggleTrayMenu={() => setTrayMenuOpen((v) => !v)}
-        onCloseTrayMenu={() => setTrayMenuOpen(false)}
-        onQuickScanFromTray={() => {
-          setIsMinimizedToTray(false);
-          setActiveSection('scanner');
-        }}
-        onToggleSetting={handleToggleSetting}
-        onUpdateDatabases={() => void handleUpdateDatabases('manual')}
-      />
+      <>
+        <SystemTrayOverlay
+          isMinimized={true}
+          trayMenuOpen={trayMenuOpen}
+          settings={settings}
+          dbVersion={dbVersion}
+          quarantineCount={quarantineItems.length}
+          trayNotification={trayToast}
+          onDismissTrayNotification={() => setTrayToast(null)}
+          onRestoreWindow={() => {
+            setIsMinimizedToTray(false);
+            setTrayMenuOpen(false);
+          }}
+          onToggleTrayMenu={() => setTrayMenuOpen((v) => !v)}
+          onCloseTrayMenu={() => setTrayMenuOpen(false)}
+          onQuickScanFromTray={() => {
+            setIsMinimizedToTray(false);
+            setActiveSection('scanner');
+          }}
+          onToggleSetting={handleToggleSetting}
+          onUpdateDatabases={() => void handleUpdateDatabases('manual')}
+        />
+        <TamperPinModal
+          open={Boolean(pendingTamperOp)}
+          action={pendingTamperOp?.descriptor ?? null}
+          status={tamperStatus}
+          errorMessage={tamperModalError}
+          isSubmitting={isTamperSubmitting}
+          onClose={() => {
+            setPendingTamperOp(null);
+            setTamperModalError(null);
+          }}
+          onSubmitPin={handleTamperPinSubmit}
+        />
+      </>
     );
   }
 
@@ -1239,13 +1814,7 @@ export default function App() {
               exclusions={exclusions.map((e) => e.value)}
               trustedCertificates={trustedCertificates}
               onQuarantineResult={handleQuarantineResult}
-              onAddExclusion={(value) => {
-                setExclusions((prev) => [
-                  { id: `ex-${Date.now()}`, kind: 'Путь', value, addedAt: formatNow() },
-                  ...prev,
-                ]);
-                notifyUser(`Путь добавлен в исключения: ${value}`);
-              }}
+              onAddExclusion={(value) => handleAddExclusion('Путь', value)}
               onRecordScanSession={handleRecordScanSession}
             />
           )}
@@ -1356,6 +1925,7 @@ export default function App() {
               quarantineLogs={quarantineLogs}
               behavioralEvents={behavioralEvents}
               systemEvents={systemEvents}
+              firewallRules={firewallRules}
               webBlockedCount={webLogs.length}
               behavioralBlockedCount={behavioralEvents.length}
             />
@@ -1387,15 +1957,8 @@ export default function App() {
               isCheckingQuarantineRetention={isCheckingQuarantineRetention}
               onCheckQuarantineRetentionNow={() => void handleCheckQuarantineRetention('manual')}
               exclusions={exclusions}
-              onAddExclusion={(kind, value) =>
-                setExclusions((prev) => [
-                  { id: `ex-${Date.now()}`, kind, value, addedAt: formatNow() },
-                  ...prev,
-                ])
-              }
-              onRemoveExclusion={(id) =>
-                setExclusions((prev) => prev.filter((e) => e.id !== id))
-              }
+              onAddExclusion={handleAddExclusion}
+              onRemoveExclusion={handleRemoveExclusion}
               trustedCertificates={trustedCertificates}
               onAddTrustedCertificate={(cert) => {
                 setTrustedCertificates((prev) => [cert, ...prev]);
@@ -1440,12 +2003,28 @@ export default function App() {
                   false,
                 )
               }
+              tamperStatus={tamperStatus}
+              onConfigureTamperPin={handleConfigureTamperPin}
+              onToggleTamperEnabled={handleToggleTamperEnabled}
             />
           )}
 
           {activeSection === 'architecture' && <ArchitectureView />}
         </main>
       </div>
+
+      <TamperPinModal
+        open={Boolean(pendingTamperOp)}
+        action={pendingTamperOp?.descriptor ?? null}
+        status={tamperStatus}
+        errorMessage={tamperModalError}
+        isSubmitting={isTamperSubmitting}
+        onClose={() => {
+          setPendingTamperOp(null);
+          setTamperModalError(null);
+        }}
+        onSubmitPin={handleTamperPinSubmit}
+      />
     </div>
   );
 }

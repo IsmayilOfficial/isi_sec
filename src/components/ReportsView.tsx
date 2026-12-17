@@ -1,17 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ClipboardList,
   Copy,
   Download,
   FileSpreadsheet,
   FileText,
   Loader2,
   Printer,
+  Search,
   ShieldBan,
   ShieldCheck,
   Sparkles,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import {
   CartesianGrid,
@@ -24,13 +27,18 @@ import {
 } from 'recharts';
 import type {
   BehavioralEvent,
+  FirewallAppRule,
   QuarantineItem,
   QuarantineLogEntry,
   ScanHistoryEntry,
+  SystemEventCategory,
   SystemLogEvent,
 } from '../types/antivirus';
 import { parseQuarantinedAtMs } from '../utils/quarantineRetention';
 import { ActivityHeatmapWidget } from './ActivityHeatmapWidget';
+import { NetworkTrafficHistogramWidget } from './NetworkTrafficHistogramWidget';
+import { ThreatDirectoryTreemapWidget } from './ThreatDirectoryTreemapWidget';
+import { ThreatHistogramWidget } from './ThreatHistogramWidget';
 
 interface ReportsViewProps {
   scanHistory: ScanHistoryEntry[];
@@ -38,6 +46,7 @@ interface ReportsViewProps {
   quarantineLogs: QuarantineLogEntry[];
   behavioralEvents: BehavioralEvent[];
   systemEvents: SystemLogEvent[];
+  firewallRules: FirewallAppRule[];
   webBlockedCount: number;
   behavioralBlockedCount: number;
 }
@@ -65,6 +74,29 @@ interface DailyThreatPoint {
 
 type TrendWindow = 30 | 14;
 type SeriesFilter = 'all' | 'detected' | 'blocked';
+type SystemEventFilter = 'all' | SystemEventCategory;
+
+const SYSTEM_EVENT_FILTER_OPTIONS: Array<{
+  id: SystemEventFilter;
+  label: string;
+}> = [
+  { id: 'all', label: 'Все' },
+  { id: 'file-access', label: 'file-access' },
+  { id: 'service', label: 'service' },
+  { id: 'autostart', label: 'autostart' },
+];
+
+const SYSTEM_EVENT_CATEGORY_LABELS: Record<SystemEventCategory, string> = {
+  'file-access': 'Критические файлы',
+  service: 'Служба и защита',
+  autostart: 'Автозагрузка',
+};
+
+const SYSTEM_EVENT_SEVERITY_LABELS: Record<SystemLogEvent['severity'], string> = {
+  critical: 'Критическое',
+  warning: 'Внимание',
+  info: 'Контроль',
+};
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -161,6 +193,7 @@ export function ReportsView({
   quarantineLogs,
   behavioralEvents,
   systemEvents,
+  firewallRules,
   webBlockedCount,
   behavioralBlockedCount,
 }: ReportsViewProps) {
@@ -169,10 +202,85 @@ export function ReportsView({
   const [seriesFilter, setSeriesFilter] = useState<SeriesFilter>('all');
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
+  const [eventCategoryFilter, setEventCategoryFilter] = useState<SystemEventFilter>('all');
+  const [eventSearchQuery, setEventSearchQuery] = useState('');
+  const [bridgeSystemEvents, setBridgeSystemEvents] = useState<SystemLogEvent[]>([]);
+
   const [aiSummary, setAiSummary] = useState<SecuritySummaryResult | null>(null);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const bridge = (window as unknown as {
+      isiSecBridge?: {
+        getSystemEvents?: (limit?: number) => Promise<{
+          ok?: boolean;
+          payload?: SystemLogEvent[];
+        }>;
+      };
+    }).isiSecBridge;
+
+    if (!bridge?.getSystemEvents) return;
+    void bridge
+      .getSystemEvents(100)
+      .then((res) => {
+        if (!cancelled && res?.ok && Array.isArray(res.payload)) {
+          setBridgeSystemEvents(res.payload);
+        }
+      })
+      .catch(() => {
+        // В веб-предпросмотре используются события из состояния приложения
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [systemEvents.length]);
+
+  const mergedSystemEvents = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: SystemLogEvent[] = [];
+    for (const item of [...bridgeSystemEvents, ...systemEvents]) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      combined.push(item);
+    }
+    return combined;
+  }, [bridgeSystemEvents, systemEvents]);
+
+  const systemEventCounts = useMemo(
+    () => ({
+      all: mergedSystemEvents.length,
+      'file-access': mergedSystemEvents.filter((e) => e.category === 'file-access').length,
+      service: mergedSystemEvents.filter((e) => e.category === 'service').length,
+      autostart: mergedSystemEvents.filter((e) => e.category === 'autostart').length,
+    }),
+    [mergedSystemEvents],
+  );
+
+  const filteredSystemEvents = useMemo(() => {
+    const q = eventSearchQuery.trim().toLowerCase();
+    return mergedSystemEvents.filter((item) => {
+      if (eventCategoryFilter !== 'all' && item.category !== eventCategoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const categoryLabel = SYSTEM_EVENT_CATEGORY_LABELS[item.category].toLowerCase();
+      const severityLabel = SYSTEM_EVENT_SEVERITY_LABELS[item.severity].toLowerCase();
+      return (
+        item.category.toLowerCase().includes(q) ||
+        categoryLabel.includes(q) ||
+        severityLabel.includes(q) ||
+        item.title.toLowerCase().includes(q) ||
+        item.target.toLowerCase().includes(q) ||
+        item.processName.toLowerCase().includes(q) ||
+        item.outcome.toLowerCase().includes(q) ||
+        item.timestamp.toLowerCase().includes(q)
+      );
+    });
+  }, [mergedSystemEvents, eventCategoryFilter, eventSearchQuery]);
 
   const totalChecked = scanHistory.reduce((acc, s) => acc + s.filesChecked, 0);
   const totalThreats = scanHistory.reduce((acc, s) => acc + s.threatsFound, 0);
@@ -375,6 +483,44 @@ export function ReportsView({
     setExportStatus('Статистика сканирований сохранена в CSV-файл.');
   };
 
+  const handleExportAuditCsv = () => {
+    if (filteredSystemEvents.length === 0) return;
+    const header = [
+      'Время',
+      'Код категории',
+      'Категория',
+      'Уровень',
+      'Действие / Событие',
+      'Объект / Ключ',
+      'Процесс',
+      'Результат',
+    ];
+    const rows = filteredSystemEvents.map((ev) => [
+      ev.timestamp,
+      ev.category,
+      SYSTEM_EVENT_CATEGORY_LABELS[ev.category],
+      SYSTEM_EVENT_SEVERITY_LABELS[ev.severity],
+      ev.title,
+      ev.target,
+      ev.processName,
+      ev.outcome,
+    ]);
+    const csv = [header, ...rows]
+      .map((line) => line.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(';'))
+      .join('\r\n');
+
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `isiSec-service-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportStatus(
+      `Аудит событий службы (${filteredSystemEvents.length} записей) сохранён в CSV-файл.`,
+    );
+  };
+
   const handleExportHtmlReport = () => {
     const generatedAt = new Date().toLocaleString('ru-RU');
     const html = `<!doctype html>
@@ -403,6 +549,18 @@ ${scanHistory
   .join('')}
 </tbody>
 </table>
+<h2>Аудит действий службы (systemEvents)</h2>
+<table>
+<thead><tr><th>Время</th><th>Категория</th><th>Уровень</th><th>Событие</th><th>Объект</th><th>Процесс</th><th>Результат</th></tr></thead>
+<tbody>
+${filteredSystemEvents
+  .map(
+    (ev) =>
+      `<tr><td>${escapeHtml(ev.timestamp)}</td><td>${escapeHtml(ev.category)}</td><td>${escapeHtml(SYSTEM_EVENT_SEVERITY_LABELS[ev.severity])}</td><td>${escapeHtml(ev.title)}</td><td>${escapeHtml(ev.target)}</td><td>${escapeHtml(ev.processName)}</td><td>${escapeHtml(ev.outcome)}</td></tr>`,
+  )
+  .join('')}
+</tbody>
+</table>
 <h2>Объекты в карантине</h2>
 <table>
 <thead><tr><th>Файл</th><th>Угроза</th><th>Слой</th><th>Дата изоляции</th><th>Алгоритм</th></tr></thead>
@@ -411,6 +569,18 @@ ${quarantineItems
   .map(
     (q) =>
       `<tr><td>${escapeHtml(q.fileName)}</td><td>${escapeHtml(q.threatName)}</td><td>${escapeHtml(q.detectionLayer)}</td><td>${escapeHtml(q.quarantinedAt)}</td><td>${escapeHtml(q.encryptedAlg)}</td></tr>`,
+  )
+  .join('')}
+</tbody>
+</table>
+<h2>Сетевая активность по правилам экрана</h2>
+<table>
+<thead><tr><th>Приложение</th><th>Процесс</th><th>Порт / протокол</th><th>Входящий поток</th><th>Сессии</th><th>Политика</th></tr></thead>
+<tbody>
+${firewallRules
+  .map(
+    (r) =>
+      `<tr><td>${escapeHtml(r.appName)}</td><td>${escapeHtml(r.processName)}</td><td>${escapeHtml(r.portProtocol)}</td><td>${(r.rxBytesPerSec / 1024).toFixed(1)} КБ/с</td><td>${r.activeInboundConnections}</td><td>${r.blockInbound ? 'Заблокировано' : 'Разрешено'}</td></tr>`,
   )
   .join('')}
 </tbody>
@@ -687,6 +857,15 @@ ${quarantineItems
           )}
         </div>
       </section>
+
+      {/* Гистограмма обнаруженных угроз по дням или неделям из scanHistory */}
+      <ThreatHistogramWidget scanHistory={scanHistory} />
+
+      {/* Гистограмма входящего/исходящего трафика в реальном времени на основе firewallRules */}
+      <NetworkTrafficHistogramWidget firewallRules={firewallRules} />
+
+      {/* Threat Heatmap — распределение обнаруженных угроз по системным каталогам (D3.js Treemap) */}
+      <ThreatDirectoryTreemapWidget scanHistory={scanHistory} />
 
       {/* Тепловая карта активности попыток доступа к защищённым файлам по времени суток */}
       <ActivityHeatmapWidget
@@ -991,6 +1170,183 @@ ${quarantineItems
               Записи журнала карантина отсутствуют.
             </div>
           )}
+        </div>
+      </section>
+
+      {/* Фильтруемая таблица аудита действий службы (systemEvents) */}
+      <section
+        aria-labelledby="service-audit-table-heading"
+        className="rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-6 space-y-4"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <ClipboardList className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
+              <h3
+                id="service-audit-table-heading"
+                className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100"
+              >
+                Аудит действий службы и системных событий
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              Показано {filteredSystemEvents.length} из {mergedSystemEvents.length} событий (file-access, service, autostart)
+            </p>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Фильтр категорий аудита службы"
+            className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#14171D] border border-slate-200/80 dark:border-slate-800 no-print self-start lg:self-auto"
+          >
+            {SYSTEM_EVENT_FILTER_OPTIONS.map((opt) => {
+              const active = eventCategoryFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setEventCategoryFilter(opt.id)}
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    active
+                      ? 'bg-white dark:bg-[#232833] text-[#0067C0] dark:text-[#4CC2FF] shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label} ({systemEventCounts[opt.id]})
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 no-print">
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={eventSearchQuery}
+              onChange={(e) => setEventSearchQuery(e.target.value)}
+              placeholder="Поиск по категории (file-access, service, autostart), процессу, объекту или результату..."
+              aria-label="Поиск по категориям и событиям аудита службы"
+              className="w-full pl-8 pr-8 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#14171D] text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0067C0]"
+            />
+            {eventSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setEventSearchQuery('')}
+                aria-label="Очистить поиск в таблице аудита"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleExportAuditCsv}
+            disabled={filteredSystemEvents.length === 0}
+            className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#242934] disabled:opacity-50 disabled:pointer-events-none transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
+            <span>Экспорт аудита CSV</span>
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                <th className="py-2 pr-4 font-medium whitespace-nowrap">Время</th>
+                <th className="py-2 pr-4 font-medium whitespace-nowrap">Категория</th>
+                <th className="py-2 pr-4 font-medium whitespace-nowrap">Уровень</th>
+                <th className="py-2 pr-4 font-medium">Действие службы и объект</th>
+                <th className="py-2 pr-4 font-medium whitespace-nowrap">Процесс</th>
+                <th className="py-2 font-medium whitespace-nowrap">Результат</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {filteredSystemEvents.length > 0 ? (
+                filteredSystemEvents.map((ev) => {
+                  const severityClass =
+                    ev.severity === 'critical'
+                      ? 'text-red-700 dark:text-red-400 font-medium'
+                      : ev.severity === 'warning'
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-[#0067C0] dark:text-[#4CC2FF] font-medium';
+                  const outcomeClass =
+                    ev.outcome === 'Заблокировано' || ev.outcome === 'Превышен порог'
+                      ? 'text-red-700 dark:text-red-400 font-medium'
+                      : ev.outcome === 'Изолировано' || ev.outcome === 'Изменено'
+                        ? 'text-amber-700 dark:text-amber-400 font-medium'
+                        : 'text-emerald-700 dark:text-emerald-400 font-medium';
+
+                  return (
+                    <tr
+                      key={ev.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-[#222732]"
+                    >
+                      <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {ev.timestamp}
+                      </td>
+                      <td className="py-2.5 pr-4 whitespace-nowrap">
+                        <div className="font-medium text-slate-800 dark:text-slate-200">
+                          {SYSTEM_EVENT_CATEGORY_LABELS[ev.category]}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {ev.category}
+                        </div>
+                      </td>
+                      <td className={`py-2.5 pr-4 whitespace-nowrap ${severityClass}`}>
+                        {SYSTEM_EVENT_SEVERITY_LABELS[ev.severity]}
+                      </td>
+                      <td className="py-2.5 pr-4 min-w-[220px]">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {ev.title}
+                        </div>
+                        <div
+                          title={ev.target}
+                          className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[340px]"
+                        >
+                          {ev.target}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {ev.processName}
+                      </td>
+                      <td className={`py-2.5 whitespace-nowrap ${outcomeClass}`}>
+                        {ev.outcome}
+                      </td>
+                    </tr>
+                  );
+                })
+              ) : (
+                <tr>
+                  <td colSpan={6} className="py-6 text-center space-y-2">
+                    <p className="text-slate-500 dark:text-slate-400">
+                      Событий аудита, соответствующих выбранной категории или поисковому запросу, не найдено.
+                    </p>
+                    {(eventCategoryFilter !== 'all' || eventSearchQuery.trim() !== '') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEventCategoryFilter('all');
+                          setEventSearchQuery('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#242934] no-print"
+                      >
+                        Сбросить фильтры
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </section>
     </div>

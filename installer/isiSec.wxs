@@ -1,4 +1,6 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix
+  xmlns="http://wixtoolset.org/schemas/v4/wxs"
+  xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
     Name="исиSec — Антивирусная защита"
     Manufacturer="исиSec Security"
@@ -8,8 +10,27 @@
     <MajorUpgrade DowngradeErrorMessage="Более новая версия исиSec уже установлена." />
     <MediaTemplate EmbedCab="yes" />
 
+    <!-- Локализация-независимые учётные записи (SID) для DACL службы и каталогов на любой редакции Windows -->
+    <PropertyRef Id="WIX_ACCOUNT_LOCALSYSTEM" />
+    <PropertyRef Id="WIX_ACCOUNT_ADMINISTRATORS" />
+    <PropertyRef Id="WIX_ACCOUNT_USERS" />
+    <PropertyRef Id="WIX_ACCOUNT_AUTHENTICATEDUSERS" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="isiSec">
+        <!-- Запрет изменения, подмены или удаления бинарных файлов исиSec обычными пользователями -->
+        <Component Id="InstallFolderAcl" Guid="D91B7302-1122-4C33-8A44-AABBCCDDEEFF">
+          <CreateFolder>
+            <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+            <util:PermissionEx User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericAll="yes" />
+            <util:PermissionEx
+              User="[WIX_ACCOUNT_USERS]"
+              GenericRead="yes"
+              GenericExecute="yes"
+              Read="yes" />
+          </CreateFolder>
+        </Component>
+
         <Component Id="ServiceBinary" Guid="A91B7302-1122-4C33-8A44-112233445566">
           <File Id="isiSecServiceExe" Source="target\release\isisec_service.exe" KeyPath="yes" />
           <ServiceInstall
@@ -20,7 +41,18 @@
             Type="ownProcess"
             Start="auto"
             Account="LocalSystem"
-            ErrorControl="normal" />
+            ErrorControl="normal">
+            <!-- Защита службы от остановки, паузы, изменения параметров и удаления непривилегированными пользователями -->
+            <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+            <util:PermissionEx User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericAll="yes" />
+            <util:PermissionEx
+              User="[WIX_ACCOUNT_AUTHENTICATEDUSERS]"
+              ServiceQueryConfig="yes"
+              ServiceQueryStatus="yes"
+              ServiceEnumerateDependents="yes"
+              ServiceInterrogate="yes"
+              ReadPermission="yes" />
+          </ServiceInstall>
           <ServiceControl
             Id="StartisiSecService"
             Name="isiSecService"
@@ -51,9 +83,23 @@
       </Directory>
     </StandardDirectory>
 
+    <!-- Закрытый каталог данных службы (SQLite с солью/хешем Tamper PIN, DPAPI-ключ, карантин) -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="ProtectedDataDir" Name="isiSec">
+        <Component Id="ProgramDataAcl" Guid="C91B7302-1122-4C33-8A44-998877665544">
+          <CreateFolder>
+            <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+            <util:PermissionEx User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericAll="yes" />
+          </CreateFolder>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
     <Feature Id="MainFeature" Title="исиSec Core" Level="1">
+      <ComponentRef Id="InstallFolderAcl" />
       <ComponentRef Id="ServiceBinary" />
       <ComponentRef Id="DesktopAppFiles" />
+      <ComponentRef Id="ProgramDataAcl" />
     </Feature>
   </Package>
 </Wix>

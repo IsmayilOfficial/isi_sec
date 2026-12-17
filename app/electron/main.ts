@@ -1,4 +1,15 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  session,
+  shell,
+  Tray,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -6,6 +17,103 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVICE_PIPE = '\\\\.\\pipe\\isiSecCoreIPC';
+const SERVICE_IPC_TIMEOUT_MS = 5000;
+const SERVICE_IPC_MAX_BYTES = 1024 * 1024;
+const ALLOWED_SERVICE_METHODS = new Set([
+  'GetStatus',
+  'ScanPath',
+  'RestoreQuarantine',
+  'DeleteQuarantine',
+  'UpdateSettings',
+  'SetShieldState',
+  'GetShieldStates',
+  'GetTamperStatus',
+  'ConfigureTamperPin',
+  'SetTamperEnabled',
+  'VerifyTamperPin',
+  'ManageExclusion',
+  'GetExclusions',
+  'ManageFirewallRule',
+  'GetFirewallRules',
+  'GetSystemEvents',
+]);
+const ALLOWED_SENSITIVITIES = new Set(['basic', 'balanced', 'strict']);
+const ALLOWED_SHIELDS = new Set([
+  'realtime_fs_guard',
+  'behavioral_monitor',
+  'ransomware_folder_shield',
+  'web_extension_shield',
+  'self_protection_locked',
+]);
+
+function sanitizeString(raw: unknown, maxLen = 256): string {
+  if (typeof raw !== 'string') return '';
+  let out = '';
+  for (let i = 0; i < raw.length && out.length < maxLen; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += raw[i];
+    }
+  }
+  return out.trim();
+}
+
+function sanitizeOptionalPin(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let out = '';
+  for (let i = 0; i < raw.length && out.length < 64; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += raw[i];
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateSafeLocalPath(raw: unknown, maxLen = 512): string {
+  const cleaned = sanitizeString(raw, maxLen);
+  if (!cleaned) {
+    throw new Error('Путь не может быть пустым');
+  }
+  if (cleaned.startsWith('\\\\') || cleaned.includes('..')) {
+    throw new Error('Сетевые UNC-пути и переходы ".." запрещены');
+  }
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(path.basename(cleaned))) {
+    throw new Error('Запрещённое системное имя устройства');
+  }
+  return cleaned;
+}
+
+function validateQuarantineId(raw: unknown): string {
+  const id = sanitizeString(raw, 64);
+  if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
+    throw new Error('Некорректный идентификатор объекта карантина');
+  }
+  return id;
+}
+
+function assertTrustedIpcSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error('Окно приложения недоступно');
+  }
+  const senderFrame = event.senderFrame;
+  if (!senderFrame || senderFrame !== mainWindow.webContents.mainFrame) {
+    throw new Error('Недоверенный источник IPC-вызова');
+  }
+  const frameUrl = senderFrame.url || '';
+  if (process.env.VITE_DEV_SERVER_URL) {
+    try {
+      const devOrigin = new URL(process.env.VITE_DEV_SERVER_URL).origin;
+      if (new URL(frameUrl).origin !== devOrigin) {
+        throw new Error('Источник IPC не соответствует dev-серверу');
+      }
+    } catch {
+      throw new Error('Источник IPC не соответствует dev-серверу');
+    }
+  } else if (!frameUrl.startsWith('file://')) {
+    throw new Error('Источник IPC должен загружаться из локального пакета');
+  }
+}
 
 export interface TrayProtectionState {
   realtimeFsGuard: boolean;
@@ -206,25 +314,67 @@ let trayState: TrayProtectionState = {
 
 function sendServiceIpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const body = Buffer.from(JSON.stringify({ method, params }), 'utf8');
+    if (body.length === 0 || body.length > SERVICE_IPC_MAX_BYTES) {
+      reject(new Error('Некорректный размер IPC-запроса (лимит 1 МиБ)'));
+      return;
+    }
+
+    const header = Buffer.allocUnsafe(4);
+    header.writeUInt32LE(body.length, 0);
+    const frame = Buffer.concat([header, body]);
+
     const client = net.createConnection(SERVICE_PIPE, () => {
-      const payload = JSON.stringify({ method, params }) + '\n';
-      client.write(payload);
+      client.write(frame);
     });
 
-    let buffer = '';
-    client.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      if (buffer.includes('\n')) {
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      client.destroy();
+      reject(err);
+    };
+
+    client.setTimeout(SERVICE_IPC_TIMEOUT_MS, () => {
+      finishError(new Error('Превышено время ожидания ответа службы Named Pipe'));
+    });
+
+    let rxBuffer = Buffer.alloc(0);
+    let expectedLen: number | null = null;
+    client.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      rxBuffer = Buffer.concat([rxBuffer, chunk]);
+      if (rxBuffer.length > SERVICE_IPC_MAX_BYTES + 4) {
+        finishError(new Error('Превышен максимальный размер ответа Named Pipe'));
+        return;
+      }
+      if (expectedLen === null && rxBuffer.length >= 4) {
+        expectedLen = rxBuffer.readUInt32LE(0);
+        if (expectedLen === 0 || expectedLen > SERVICE_IPC_MAX_BYTES) {
+          finishError(new Error('Некорректный размер кадра ответа Named Pipe'));
+          return;
+        }
+      }
+      if (expectedLen !== null && rxBuffer.length >= 4 + expectedLen) {
+        settled = true;
+        const jsonBuf = rxBuffer.subarray(4, 4 + expectedLen);
         client.end();
         try {
-          resolve(JSON.parse(buffer.trim()));
+          resolve(JSON.parse(jsonBuf.toString('utf8')));
         } catch (err) {
           reject(err);
         }
       }
     });
 
-    client.on('error', (err) => reject(err));
+    client.on('end', () => {
+      if (!settled) {
+        finishError(new Error('Служба закрыла канал Named Pipe до завершения кадра'));
+      }
+    });
+
+    client.on('error', (err) => finishError(err));
   });
 }
 
@@ -299,12 +449,16 @@ function refreshTrayMenu(): void {
       type: 'checkbox',
       checked: trayState.realtimeFsGuard,
       click: (menuItem) => {
-        trayState.realtimeFsGuard = menuItem.checked;
+        const requested = Boolean(menuItem.checked);
+        // Восстанавливаем фактическое состояние в трее до подтверждения PIN в окне и службе
         refreshTrayMenu();
+        if (!requested) {
+          showMainWindow('overview');
+        }
         mainWindow?.webContents.send('isisec:tray-action', {
-          type: 'toggle-setting',
+          type: 'request-toggle-shield',
           key: 'realtimeFsGuard',
-          value: menuItem.checked,
+          value: requested,
         });
       },
     },
@@ -363,6 +517,24 @@ function createMainWindow(contextScanPath?: string, startMinimized = false): voi
     },
   });
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (process.env.VITE_DEV_SERVER_URL) {
+      try {
+        if (new URL(targetUrl).origin !== new URL(process.env.VITE_DEV_SERVER_URL).origin) {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
+    } else if (!targetUrl.startsWith('file://')) {
+      event.preventDefault();
+    }
+  });
+
   mainWindow.on('close', (event) => {
     if (!isQuitting && trayState.minimizeToTray) {
       event.preventDefault();
@@ -381,43 +553,235 @@ function createMainWindow(contextScanPath?: string, startMinimized = false): voi
 }
 
 app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const devOrigin = process.env.VITE_DEV_SERVER_URL
+      ? new URL(process.env.VITE_DEV_SERVER_URL).origin
+      : '';
+    const scriptSrc = devOrigin ? `'self' ${devOrigin}` : `'self'`;
+    const connectSrc = devOrigin ? `'self' ${devOrigin}` : `'self'`;
+    const csp = [
+      `default-src 'self'`,
+      `script-src ${scriptSrc}`,
+      `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com`,
+      `font-src 'self' https://fonts.gstatic.com`,
+      `img-src 'self' data: blob:`,
+      `connect-src ${connectSrc}`,
+      `object-src 'none'`,
+      `base-uri 'self'`,
+      `frame-ancestors 'none'`,
+    ].join('; ');
+
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [csp],
+        'X-Content-Type-Options': ['nosniff'],
+      },
+    });
+  });
+
   const argIdx = process.argv.indexOf('--scan-path');
-  const contextScanPath = argIdx !== -1 ? process.argv[argIdx + 1] : undefined;
+  let contextScanPath: string | undefined;
+  if (argIdx !== -1 && process.argv[argIdx + 1]) {
+    try {
+      contextScanPath = validateSafeLocalPath(process.argv[argIdx + 1]);
+    } catch {
+      contextScanPath = undefined;
+    }
+  }
   const startMinimized = process.argv.includes('--minimized');
 
   ipcMain.handle(
     'isisec:service-call',
-    async (_event, method: string, params: Record<string, unknown>) => {
-      return sendServiceIpc(method, params);
+    async (event, method: unknown, params: unknown) => {
+      assertTrustedIpcSender(event);
+      if (typeof method !== 'string' || !ALLOWED_SERVICE_METHODS.has(method)) {
+        throw new Error('Запрещённый или неизвестный метод службы');
+      }
+      const p =
+        params && typeof params === 'object' && !Array.isArray(params)
+          ? (params as Record<string, unknown>)
+          : {};
+
+      if (
+        method === 'GetStatus' ||
+        method === 'GetShieldStates' ||
+        method === 'GetTamperStatus' ||
+        method === 'GetExclusions' ||
+        method === 'GetFirewallRules'
+      ) {
+        return sendServiceIpc(method, {});
+      }
+      if (method === 'GetSystemEvents') {
+        const rawLimit = Number(p.limit ?? 50);
+        const limit =
+          Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+        return sendServiceIpc('GetSystemEvents', { limit });
+      }
+      if (method === 'ScanPath') {
+        const rawTarget = sanitizeString(p.path, 512);
+        const safePath = rawTarget === 'quick' ? 'quick' : validateSafeLocalPath(rawTarget);
+        return sendServiceIpc('ScanPath', { path: safePath });
+      }
+      if (method === 'RestoreQuarantine') {
+        const safeId = validateQuarantineId(p.id);
+        const pin = sanitizeOptionalPin(p.pin);
+        return sendServiceIpc('RestoreQuarantine', {
+          id: safeId,
+          ...(pin !== undefined ? { pin } : {}),
+        });
+      }
+      if (method === 'DeleteQuarantine') {
+        const safeId = validateQuarantineId(p.id);
+        return sendServiceIpc('DeleteQuarantine', { id: safeId });
+      }
+      if (method === 'SetShieldState') {
+        const shield = sanitizeString(p.shield, 48);
+        if (!ALLOWED_SHIELDS.has(shield)) {
+          throw new Error('Недопустимый идентификатор модуля защиты');
+        }
+        const pin = sanitizeOptionalPin(p.pin);
+        return sendServiceIpc('SetShieldState', {
+          shield,
+          enabled: Boolean(p.enabled),
+          ...(pin !== undefined ? { pin } : {}),
+        });
+      }
+      if (method === 'ConfigureTamperPin') {
+        const newPin = sanitizeOptionalPin(p.new_pin ?? p.newPin);
+        if (!newPin || newPin.length < 4) {
+          throw new Error('PIN-код должен содержать минимум 4 символа');
+        }
+        const currentPin = sanitizeOptionalPin(p.current_pin ?? p.currentPin);
+        return sendServiceIpc('ConfigureTamperPin', {
+          new_pin: newPin,
+          ...(currentPin !== undefined ? { current_pin: currentPin } : {}),
+        });
+      }
+      if (method === 'SetTamperEnabled') {
+        const pin = sanitizeOptionalPin(p.pin);
+        return sendServiceIpc('SetTamperEnabled', {
+          enabled: Boolean(p.enabled),
+          ...(pin !== undefined ? { pin } : {}),
+        });
+      }
+      if (method === 'VerifyTamperPin') {
+        const pin = sanitizeOptionalPin(p.pin);
+        if (!pin) {
+          throw new Error('Введите PIN-код защиты от изменений');
+        }
+        return sendServiceIpc('VerifyTamperPin', { pin });
+      }
+      if (method === 'ManageExclusion') {
+        const action = sanitizeString(p.action, 16);
+        const kind = sanitizeString(p.kind, 16);
+        const value = sanitizeString(p.value, 512);
+        if ((action !== 'add' && action !== 'remove') || !value) {
+          throw new Error('Некорректные параметры исключения');
+        }
+        if (kind !== 'path' && kind !== 'sha256' && kind !== 'extension') {
+          throw new Error('Некорректный тип исключения');
+        }
+        const pin = sanitizeOptionalPin(p.pin);
+        return sendServiceIpc('ManageExclusion', {
+          action,
+          kind,
+          value,
+          ...(pin !== undefined ? { pin } : {}),
+        });
+      }
+      if (method === 'ManageFirewallRule') {
+        const action = sanitizeString(p.action, 16);
+        const id = validateQuarantineId(p.id);
+        if (action !== 'add' && action !== 'remove' && action !== 'toggle') {
+          throw new Error('Недопустимое действие правила МСЭ');
+        }
+        const rawPort = Number(p.port ?? 0);
+        const port = Number.isFinite(rawPort) ? Math.max(0, Math.min(65535, Math.floor(rawPort))) : 0;
+        const pin = sanitizeOptionalPin(p.pin);
+        return sendServiceIpc('ManageFirewallRule', {
+          action,
+          id,
+          name: sanitizeString(p.name, 128),
+          direction: p.direction === 'inbound' ? 'inbound' : 'outbound',
+          protocol: p.protocol === 'udp' || p.protocol === 'any' ? p.protocol : 'tcp',
+          remote_host: sanitizeString(p.remote_host ?? p.remoteHost, 256) || '*',
+          port,
+          rule_action: p.rule_action === 'allow' || p.ruleAction === 'allow' ? 'allow' : 'block',
+          enabled: Boolean(p.enabled),
+          ...(pin !== undefined ? { pin } : {}),
+        });
+      }
+
+      const sensitivity = sanitizeString(p.sensitivity, 16);
+      if (!ALLOWED_SENSITIVITIES.has(sensitivity)) {
+        throw new Error('Недопустимый уровень чувствительности');
+      }
+      return sendServiceIpc('UpdateSettings', {
+        sensitivity,
+        dnd_mode: Boolean(p.dnd_mode),
+        cloud_opt_in: Boolean(p.cloud_opt_in),
+      });
     },
   );
 
-  ipcMain.handle('isisec:minimize-to-tray', () => {
+  ipcMain.handle('isisec:minimize-to-tray', (event) => {
+    assertTrustedIpcSender(event);
     mainWindow?.hide();
     return true;
   });
 
-  ipcMain.handle('isisec:sync-tray-state', (_event, nextState: Partial<TrayProtectionState>) => {
-    trayState = { ...trayState, ...nextState };
+  ipcMain.handle('isisec:sync-tray-state', (event, nextState: Partial<TrayProtectionState>) => {
+    assertTrustedIpcSender(event);
+    const s = nextState && typeof nextState === 'object' ? nextState : {};
+    const dbVer = sanitizeString(s.dbVersion, 24);
+    trayState = {
+      realtimeFsGuard:
+        typeof s.realtimeFsGuard === 'boolean' ? s.realtimeFsGuard : trayState.realtimeFsGuard,
+      behavioralMonitor:
+        typeof s.behavioralMonitor === 'boolean'
+          ? s.behavioralMonitor
+          : trayState.behavioralMonitor,
+      ransomwareFolderShield:
+        typeof s.ransomwareFolderShield === 'boolean'
+          ? s.ransomwareFolderShield
+          : trayState.ransomwareFolderShield,
+      gamingDndMode:
+        typeof s.gamingDndMode === 'boolean' ? s.gamingDndMode : trayState.gamingDndMode,
+      quarantineCount:
+        typeof s.quarantineCount === 'number' && Number.isFinite(s.quarantineCount)
+          ? Math.max(0, Math.min(100_000, Math.floor(s.quarantineCount)))
+          : trayState.quarantineCount,
+      dbVersion: /^\d{4}\.\d{2}\.\d{2}-\d{1,4}$/.test(dbVer) ? dbVer : trayState.dbVersion,
+      minimizeToTray:
+        typeof s.minimizeToTray === 'boolean' ? s.minimizeToTray : trayState.minimizeToTray,
+    };
     refreshTrayMenu();
     return true;
   });
 
   ipcMain.handle(
     'isisec:set-autostart',
-    async (_event, opts: { enabled: boolean; startMinimized: boolean }) => {
+    async (event, opts: { enabled: boolean; startMinimized: boolean }) => {
+      assertTrustedIpcSender(event);
+      const enabled = Boolean(opts?.enabled);
+      const startMinimizedFlag = Boolean(opts?.startMinimized);
       try {
         const res = await sendServiceIpc('SetAutostart', {
-          enabled: opts.enabled,
-          start_minimized: opts.startMinimized,
+          enabled,
+          start_minimized: startMinimizedFlag,
         });
         return { ok: true, via: 'rust-service', result: res };
       } catch {
         // Fallback через встроенный API Electron (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
         app.setLoginItemSettings({
-          openAtLogin: opts.enabled,
+          openAtLogin: enabled,
           path: process.execPath,
-          args: opts.enabled && opts.startMinimized ? ['--minimized'] : [],
+          args: enabled && startMinimizedFlag ? ['--minimized'] : [],
         });
         return {
           ok: true,
@@ -428,7 +792,8 @@ app.whenReady().then(() => {
     },
   );
 
-  ipcMain.handle('isisec:get-autostart', async () => {
+  ipcMain.handle('isisec:get-autostart', async (event) => {
+    assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('GetAutostart', {});
     } catch {
@@ -440,15 +805,44 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('isisec:save-schedule', async (_event, schedule: Record<string, unknown>) => {
+  ipcMain.handle('isisec:save-schedule', async (event, schedule: Record<string, unknown>) => {
+    assertTrustedIpcSender(event);
+    const s = schedule && typeof schedule === 'object' ? schedule : {};
+    const customPathRaw = sanitizeString(s.custom_path, 260);
+    const safeCustomPath =
+      customPathRaw && !customPathRaw.startsWith('\\\\') && !customPathRaw.includes('..')
+        ? customPathRaw
+        : 'C:\\Users';
+    const cpuCapRaw = Number(s.cpu_cap_percent);
+    const validatedSchedule = {
+      id: sanitizeString(s.id, 32) || 'default',
+      enabled: Boolean(s.enabled),
+      frequency: s.frequency === 'weekly' ? 'weekly' : 'daily',
+      time_hhmm:
+        typeof s.time_hhmm === 'string' && /^\d{2}:\d{2}$/.test(s.time_hhmm)
+          ? s.time_hhmm
+          : '03:00',
+      weekdays_json: sanitizeString(s.weekdays_json, 64) || '[0]',
+      scan_mode:
+        s.scan_mode === 'full' || s.scan_mode === 'custom' ? s.scan_mode : 'quick',
+      custom_path: safeCustomPath,
+      defer_during_dnd: Boolean(s.defer_during_dnd),
+      only_on_ac_power: Boolean(s.only_on_ac_power),
+      cpu_cap_percent:
+        Number.isFinite(cpuCapRaw) && cpuCapRaw >= 5 && cpuCapRaw <= 25
+          ? Math.round(cpuCapRaw)
+          : 15,
+      last_run_at: typeof s.last_run_at === 'string' ? sanitizeString(s.last_run_at, 48) : null,
+    };
     try {
-      return await sendServiceIpc('SaveSchedule', { schedule });
+      return await sendServiceIpc('SaveSchedule', { schedule: validatedSchedule });
     } catch {
       return { ok: true, persistedLocally: true };
     }
   });
 
-  ipcMain.handle('isisec:export-pdf', async () => {
+  ipcMain.handle('isisec:export-pdf', async (event) => {
+    assertTrustedIpcSender(event);
     if (!mainWindow || mainWindow.isDestroyed()) {
       return { ok: false, error: 'Окно недоступно' };
     }
@@ -469,13 +863,15 @@ app.whenReady().then(() => {
     return { ok: true, filePath };
   });
 
-  ipcMain.handle('isisec:print-native', () => {
+  ipcMain.handle('isisec:print-native', (event) => {
+    assertTrustedIpcSender(event);
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     mainWindow.webContents.print({ silent: false, printBackground: true });
     return true;
   });
 
-  ipcMain.handle('isisec:cloud-hash-check', async (_event, sha256: string) => {
+  ipcMain.handle('isisec:cloud-hash-check', async (event, sha256: string) => {
+    assertTrustedIpcSender(event);
     const clean = String(sha256 || '').trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(clean)) {
       return { ok: false, error: 'Некорректный SHA-256 хеш' };
@@ -489,6 +885,7 @@ app.whenReady().then(() => {
       }
       const resp = await fetch(`https://www.virustotal.com/api/v3/files/${clean}`, {
         headers: { 'x-apikey': apiKey },
+        signal: AbortSignal.timeout(6000),
       });
       if (resp.status === 404) {
         return {
@@ -538,7 +935,8 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('isisec:get-resource-metrics', async () => {
+  ipcMain.handle('isisec:get-resource-metrics', async (event) => {
+    assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('GetResourceMetrics', {});
     } catch {
@@ -572,7 +970,8 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('isisec:get-disk-smart-health', async () => {
+  ipcMain.handle('isisec:get-disk-smart-health', async (event) => {
+    assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('GetDiskSmartHealth', {});
     } catch {
@@ -586,7 +985,8 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'isisec:play-sound-alert',
-    async (_event, opts: { kind: 'threat' | 'scan_complete' | 'test'; wavPath?: string }) => {
+    async (event, opts: { kind: 'threat' | 'scan_complete' | 'test'; wavPath?: string }) => {
+      assertTrustedIpcSender(event);
       const kind =
         opts?.kind === 'threat' || opts?.kind === 'scan_complete' ? opts.kind : 'test';
 
@@ -594,7 +994,7 @@ app.whenReady().then(() => {
         try {
           await sendServiceIpc('PlaySoundAlert', {
             kind,
-            wav_path: typeof opts?.wavPath === 'string' ? opts.wavPath : null,
+            wav_path: null,
           });
         } catch {
           // Если служба в Session 0 или недоступна, проигрываем в текущей пользовательской сессии
@@ -627,7 +1027,8 @@ app.whenReady().then(() => {
     },
   );
 
-  ipcMain.handle('isisec:set-auto-update', async (_event, enabled: boolean) => {
+  ipcMain.handle('isisec:set-auto-update', async (event, enabled: boolean) => {
+    assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('SetAutoUpdate', { enabled: Boolean(enabled) });
     } catch {
@@ -638,8 +1039,10 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('isisec:check-signature-updates', async (_event, currentVersion: string) => {
-    const cleanVer = String(currentVersion || '2026.12.01-01');
+  ipcMain.handle('isisec:check-signature-updates', async (event, currentVersion: string) => {
+    assertTrustedIpcSender(event);
+    const rawVer = sanitizeString(currentVersion, 24);
+    const cleanVer = /^\d{4}\.\d{2}\.\d{2}-\d{1,4}$/.test(rawVer) ? rawVer : '2026.12.01-01';
     try {
       return await sendServiceIpc('CheckSignatureUpdates', { current_version: cleanVer });
     } catch {
@@ -664,7 +1067,8 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('isisec:get-network-activity', async () => {
+  ipcMain.handle('isisec:get-network-activity', async (event) => {
+    assertTrustedIpcSender(event);
     try {
       return await sendServiceIpc('GetNetworkActivity', {});
     } catch {
@@ -700,9 +1104,12 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     'isisec:set-quarantine-auto-purge',
-    async (_event, params: { enabled: boolean; maxAgeDays?: number }) => {
+    async (event, params: { enabled: boolean; maxAgeDays?: number }) => {
+      assertTrustedIpcSender(event);
       const enabled = Boolean(params?.enabled);
-      const max_age_days = Number(params?.maxAgeDays ?? 30);
+      const rawDays = Number(params?.maxAgeDays ?? 30);
+      const max_age_days =
+        Number.isFinite(rawDays) ? Math.max(1, Math.min(3650, Math.floor(rawDays))) : 30;
       try {
         return await sendServiceIpc('SetQuarantineAutoPurge', { enabled, max_age_days });
       } catch {
@@ -719,8 +1126,11 @@ app.whenReady().then(() => {
     },
   );
 
-  ipcMain.handle('isisec:purge-expired-quarantine', async (_event, maxAgeDays: number) => {
-    const max_age_days = Math.max(1, Number(maxAgeDays ?? 30));
+  ipcMain.handle('isisec:purge-expired-quarantine', async (event, maxAgeDays: number) => {
+    assertTrustedIpcSender(event);
+    const rawDays = Number(maxAgeDays ?? 30);
+    const max_age_days =
+      Number.isFinite(rawDays) ? Math.max(1, Math.min(3650, Math.floor(rawDays))) : 30;
     try {
       return await sendServiceIpc('PurgeExpiredQuarantine', { max_age_days });
     } catch {
@@ -738,7 +1148,7 @@ app.whenReady().then(() => {
   ipcMain.handle(
     'isisec:manage-trusted-certificate',
     async (
-      _event,
+      event,
       params: {
         action: string;
         thumbprintSha256: string;
@@ -746,10 +1156,23 @@ app.whenReady().then(() => {
         enabled: boolean;
       },
     ) => {
+      assertTrustedIpcSender(event);
+      const action = sanitizeString(params?.action, 16);
+      if (action !== 'add' && action !== 'remove' && action !== 'toggle') {
+        throw new Error('Недопустимое действие над сертификатом');
+      }
+      const thumbprint_sha256 = sanitizeString(params?.thumbprintSha256, 64).toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(thumbprint_sha256)) {
+        throw new Error('Отпечаток сертификата должен содержать 64 hex-символа SHA-256');
+      }
+      const subject_cn = sanitizeString(params?.subjectCn, 128);
+      if (!subject_cn) {
+        throw new Error('Имя издателя (CN) не может быть пустым');
+      }
       const payload = {
-        action: String(params?.action ?? 'add'),
-        thumbprint_sha256: String(params?.thumbprintSha256 ?? ''),
-        subject_cn: String(params?.subjectCn ?? ''),
+        action,
+        thumbprint_sha256,
+        subject_cn,
         enabled: Boolean(params?.enabled ?? true),
       };
       try {
@@ -765,6 +1188,50 @@ app.whenReady().then(() => {
       }
     },
   );
+
+  ipcMain.handle('isisec:get-system-events', async (event, limit?: unknown) => {
+    assertTrustedIpcSender(event);
+    const rawLimit = Number(limit ?? 50);
+    const safeLimit =
+      Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    try {
+      const resp = (await sendServiceIpc('GetSystemEvents', { limit: safeLimit })) as {
+        ok?: boolean;
+        payload?: {
+          events?: Array<{
+            id: string;
+            timestamp: string;
+            category: string;
+            severity: string;
+            title: string;
+            target: string;
+            process_name: string;
+            outcome: string;
+            target_section?: string | null;
+          }>;
+        };
+      };
+      if (!resp?.ok || !Array.isArray(resp.payload?.events)) {
+        return resp;
+      }
+      return {
+        ok: true,
+        payload: resp.payload.events.map((ev) => ({
+          id: ev.id,
+          timestamp: ev.timestamp,
+          category: ev.category,
+          severity: ev.severity,
+          title: ev.title,
+          target: ev.target,
+          processName: ev.process_name,
+          outcome: ev.outcome,
+          targetSection: ev.target_section || undefined,
+        })),
+      };
+    } catch {
+      return { ok: false, payload: [] };
+    }
+  });
 
   createMainWindow(contextScanPath, startMinimized);
 

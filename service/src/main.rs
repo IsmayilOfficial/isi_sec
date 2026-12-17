@@ -1,64 +1,47 @@
-mod audio_alert;
-mod autostart;
-mod db;
-mod fs_watcher;
-mod quarantine;
-mod telemetry;
-
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use isisec_engine::{ScanConfig, ScannerEngine};
-use serde::{Deserialize, Serialize};
+use isisec_service::ipc::NAMED_PIPE_PATH;
+#[cfg(not(windows))]
+use isisec_service::ipc::{ServicePaths, ServiceState};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::sync::Arc;
-use tokio::sync::Mutex;
+#[cfg(not(windows))]
+use tokio::sync::watch;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::EnvFilter;
 
-pub const NAMED_PIPE_PATH: &str = r"\\.\pipe\isiSecCoreIPC";
+pub const SERVICE_NAME: &str = "isiSecService";
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "method", content = "params")]
-pub enum IpcRequest {
-    GetStatus,
-    ScanPath { path: String },
-    RestoreQuarantine { id: String },
-    DeleteQuarantine { id: String },
-    UpdateSettings { sensitivity: String, dnd_mode: bool, cloud_opt_in: bool },
-    SetAutostart { enabled: bool, start_minimized: bool },
-    GetAutostart,
-    SaveSchedule { schedule: db::ScheduledScanRecord },
-    GetSchedule,
-    CloudCheckHash { sha256: String },
-    GetResourceMetrics,
-    PlaySoundAlert { kind: String, wav_path: Option<String> },
-    SetAutoUpdate { enabled: bool },
-    CheckSignatureUpdates { current_version: String },
-    GetNetworkActivity,
-    SetQuarantineAutoPurge { enabled: bool, max_age_days: u32 },
-    PurgeExpiredQuarantine { max_age_days: u32 },
-    ManageTrustedCertificate {
-        action: String,
-        thumbprint_sha256: String,
-        subject_cn: String,
-        enabled: bool,
-    },
+/// Инициализирует ротируемое логирование службы в каталог логов (ежедневная ротация файлов).
+pub fn init_rotating_tracing(log_dir: &Path) -> Result<WorkerGuard, String> {
+    fs::create_dir_all(log_dir)
+        .map_err(|e| format!("Не удалось создать каталог логов {}: {}", log_dir.display(), e))?;
+    let file_appender = tracing_appender::rolling::daily(log_dir, "isisec-service.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(non_blocking)
+        .with_ansi(false)
+        .with_target(true)
+        .try_init();
+
+    Ok(guard)
 }
 
-#[derive(Debug, Serialize)]
-pub struct IpcResponse {
-    pub ok: bool,
-    pub payload: serde_json::Value,
-    pub error: Option<String>,
-}
-
-/// Самозащита: проверяет целостность исполняемого файла службы и запрещает несанкционированную остановку.
+/// Самозащита: проверяет целостность исполняемого файла службы и запрещает несанкционированную подмену.
 pub fn verify_self_integrity(
     binary_path: &Path,
     expected_sha256_hex: &str,
     signature_bytes: &[u8; 64],
     public_key_bytes: &[u8; 32],
 ) -> Result<(), String> {
-    let bytes = fs::read(binary_path).map_err(|e| format!("Ошибка чтения бинарного файла: {}", e))?;
+    let bytes =
+        fs::read(binary_path).map_err(|e| format!("Ошибка чтения бинарного файла: {}", e))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let actual_hex = format!("{:x}", hasher.finalize());
@@ -73,253 +56,301 @@ pub fn verify_self_integrity(
         .map_err(|_| "Недействительная цифровая подпись Ed25519 службы защиты".to_string())
 }
 
-pub fn handle_ipc_request(
-    req: IpcRequest,
-    engine: &ScannerEngine,
-    config: &ScanConfig,
-    sampler: &mut telemetry::ResourceSampler,
-) -> IpcResponse {
-    match req {
-        IpcRequest::GetStatus => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "service": "isiSecService",
-                "db_version": engine.sha256_db.version,
-                "signatures": engine.sha256_db.len(),
-                "max_cpu_percent": config.max_cpu_percent,
-            }),
-            error: None,
-        },
-        IpcRequest::ScanPath { path } => match engine.scan_file(Path::new(&path), config) {
-            Ok(result) => IpcResponse {
-                ok: true,
-                payload: serde_json::to_value(result).unwrap_or_default(),
-                error: None,
-            },
-            Err(err) => IpcResponse {
-                ok: false,
-                payload: serde_json::Value::Null,
-                error: Some(err.to_string()),
-            },
-        },
-        IpcRequest::SetAutostart {
-            enabled,
-            start_minimized,
-        } => {
-            let ui_exe = Path::new(r"C:\Program Files\isiSec\isiSec.exe");
-            match autostart::set_windows_autostart(ui_exe, enabled, start_minimized) {
-                Ok(status) => IpcResponse {
-                    ok: true,
-                    payload: serde_json::to_value(status).unwrap_or_default(),
-                    error: None,
-                },
-                Err(err) => IpcResponse {
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some(err),
-                },
-            }
+#[cfg(windows)]
+mod windows_scm {
+    use super::{init_rotating_tracing, SERVICE_NAME};
+    use isisec_service::ipc::{run_named_pipe_server, ServicePaths, ServiceState, NAMED_PIPE_PATH};
+    use std::ffi::OsString;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{oneshot, watch};
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState as WinServiceState,
+        ServiceStatus, ServiceType,
+    };
+    use windows_service::service_control_handler::{
+        self, ServiceControlHandlerResult, ServiceStatusHandle,
+    };
+    use windows_service::{define_windows_service, service_dispatcher};
+
+    define_windows_service!(ffi_service_main, windows_service_main);
+
+    fn set_service_status(
+        handle: ServiceStatusHandle,
+        state: WinServiceState,
+        controls_accepted: ServiceControlAccept,
+        exit_code: ServiceExitCode,
+        checkpoint: u32,
+        wait_hint: Duration,
+    ) -> windows_service::Result<()> {
+        handle.set_service_status(ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted,
+            exit_code,
+            checkpoint,
+            wait_hint,
+            process_id: None,
+        })
+    }
+
+    fn windows_service_main(_arguments: Vec<OsString>) {
+        if let Err(err) = run_scm_lifecycle() {
+            tracing::error!(error = %err, "Критическая ошибка системной службы исиSec");
         }
-        IpcRequest::GetAutostart => IpcResponse {
-            ok: true,
-            payload: serde_json::to_value(autostart::get_windows_autostart()).unwrap_or_default(),
-            error: None,
-        },
-        IpcRequest::RestoreQuarantine { id } | IpcRequest::DeleteQuarantine { id } => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({ "id": id }),
-            error: None,
-        },
-        IpcRequest::UpdateSettings {
-            sensitivity,
-            dnd_mode,
-            cloud_opt_in,
-        } => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "sensitivity": sensitivity,
-                "dnd_mode": dnd_mode,
-                "cloud_opt_in": cloud_opt_in,
-            }),
-            error: None,
-        },
-        IpcRequest::SaveSchedule { schedule } => IpcResponse {
-            ok: true,
-            payload: serde_json::to_value(schedule).unwrap_or_default(),
-            error: None,
-        },
-        IpcRequest::GetSchedule => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "id": "default",
-                "enabled": true,
-                "frequency": "daily",
-                "time_hhmm": "03:00"
-            }),
-            error: None,
-        },
-        IpcRequest::CloudCheckHash { sha256 } => {
-            let api_key = std::env::var("VIRUSTOTAL_API_KEY").unwrap_or_default();
-            if api_key.is_empty() {
-                return IpcResponse {
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some("VIRUSTOTAL_API_KEY не настроен в среде службы".into()),
-                };
+    }
+
+    fn run_scm_lifecycle() -> Result<(), String> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let control_tx = shutdown_tx.clone();
+
+        let status_handle = service_control_handler::register(SERVICE_NAME, move |control_event| {
+            match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    tracing::info!(
+                        ?control_event,
+                        "SCM запросил остановку/завершение работы службы"
+                    );
+                    let _ = control_tx.send(true);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
             }
-            match isisec_engine::cloud_lookup::lookup_virustotal_v3(&sha256, &api_key) {
-                Ok(report) => IpcResponse {
-                    ok: true,
-                    payload: serde_json::to_value(report).unwrap_or_default(),
-                    error: None,
-                },
-                Err(err) => IpcResponse {
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some(err),
-                },
+        })
+        .map_err(|e| format!("Не удалось зарегистрировать обработчик SCM: {}", e))?;
+
+        let _ = set_service_status(
+            status_handle,
+            WinServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            1,
+            Duration::from_secs(10),
+        );
+
+        let paths = ServicePaths::windows_default();
+        let _log_guard = match init_rotating_tracing(&paths.log_dir) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = set_service_status(
+                    status_handle,
+                    WinServiceState::Stopped,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::ServiceSpecific(1),
+                    0,
+                    Duration::default(),
+                );
+                return Err(err);
             }
+        };
+
+        if let Err(err) = isisec_service::tamper::harden_service_dacl(SERVICE_NAME) {
+            tracing::warn!(error = %err, "Не удалось применить DACL самозащиты службы");
+        } else {
+            tracing::info!("Применён DACL самозащиты службы (блокировка остановки не-администраторами)");
         }
-        IpcRequest::GetResourceMetrics => {
-            let cpu_count = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            let active_threads = ((cpu_count as f32) * (config.max_cpu_percent / 100.0))
-                .ceil()
-                .max(1.0) as usize;
-            let snapshot = sampler.sample(config.max_cpu_percent, active_threads);
-            IpcResponse {
-                ok: true,
-                payload: serde_json::to_value(snapshot).unwrap_or_default(),
-                error: None,
+
+        let state = match ServiceState::initialize(paths) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                tracing::error!(error = %err, "Не удалось инициализировать состояние службы");
+                let _ = set_service_status(
+                    status_handle,
+                    WinServiceState::Stopped,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::ServiceSpecific(2),
+                    0,
+                    Duration::default(),
+                );
+                return Err(err);
             }
-        }
-        IpcRequest::PlaySoundAlert { kind, wav_path } => {
-            let alert_kind = audio_alert::SoundAlertKind::from_str(&kind);
-            let path_opt = wav_path.as_deref().map(Path::new);
-            match audio_alert::play_windows_alert(alert_kind, path_opt) {
-                Ok(res) => IpcResponse {
-                    ok: true,
-                    payload: serde_json::to_value(res).unwrap_or_default(),
-                    error: None,
-                },
-                Err(err) => IpcResponse {
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some(err),
-                },
+        };
+
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("isisec-ipc-worker")
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let msg = format!("Не удалось запустить Tokio runtime: {}", err);
+                tracing::error!(error = %msg);
+                let _ = set_service_status(
+                    status_handle,
+                    WinServiceState::Stopped,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::ServiceSpecific(3),
+                    0,
+                    Duration::default(),
+                );
+                return Err(msg);
             }
+        };
+
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let server_state = Arc::clone(&state);
+        let server_handle = runtime.spawn(async move {
+            run_named_pipe_server(NAMED_PIPE_PATH, server_state, shutdown_rx, Some(ready_tx)).await
+        });
+
+        let ready_ok = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), ready_rx)
+                .await
+                .is_ok()
+        });
+
+        if !ready_ok {
+            let _ = shutdown_tx.send(true);
+            let _ = runtime.block_on(server_handle);
+            let _ = set_service_status(
+                status_handle,
+                WinServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(4),
+                0,
+                Duration::default(),
+            );
+            return Err("Истекло время запуска Named Pipe сервера".into());
         }
-        IpcRequest::SetAutoUpdate { enabled } => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "auto_update_enabled": enabled,
-                "interval_minutes": 60,
-                "updater_binary": r"C:\Program Files\isiSec\isisec_updater.exe",
-            }),
-            error: None,
-        },
-        IpcRequest::CheckSignatureUpdates { current_version } => {
-            let next_version = bump_signature_version(&current_version);
-            IpcResponse {
-                ok: true,
-                payload: serde_json::json!({
-                    "updated": next_version != current_version,
-                    "previous_version": current_version,
-                    "new_version": next_version,
-                    "signatures_added": 148,
-                    "signature_verified": true,
-                    "alg": "Ed25519+SHA-256",
-                }),
-                error: None,
+
+        let _ = set_service_status(
+            status_handle,
+            WinServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            ServiceExitCode::Win32(0),
+            0,
+            Duration::default(),
+        );
+        tracing::info!(pipe = %NAMED_PIPE_PATH, "Служба исиSec переведена в состояние Running");
+
+        let server_result = runtime.block_on(server_handle);
+
+        let _ = set_service_status(
+            status_handle,
+            WinServiceState::StopPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            1,
+            Duration::from_secs(5),
+        );
+
+        drop(runtime);
+
+        let exit_code = match server_result {
+            Ok(Ok(())) => ServiceExitCode::Win32(0),
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "Named Pipe сервер завершился с ошибкой");
+                ServiceExitCode::ServiceSpecific(5)
             }
-        }
-        IpcRequest::GetNetworkActivity => {
-            let snapshot = sampler.sample_network(12);
-            IpcResponse {
-                ok: true,
-                payload: serde_json::to_value(snapshot).unwrap_or_default(),
-                error: None,
+            Err(join_err) => {
+                tracing::error!(error = %join_err, "Задача Named Pipe сервера завершилась аварийно");
+                ServiceExitCode::ServiceSpecific(6)
             }
-        }
-        IpcRequest::SetQuarantineAutoPurge {
-            enabled,
-            max_age_days,
-        } => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "quarantine_auto_purge_enabled": enabled,
-                "max_age_days": max_age_days,
-                "check_interval_minutes": 60,
-            }),
-            error: None,
-        },
-        IpcRequest::PurgeExpiredQuarantine { max_age_days } => {
-            let vault_dir = Path::new(r"C:\ProgramData\isiSec\Quarantine").to_path_buf();
-            let dummy_key = [0u8; 32];
-            match quarantine::QuarantineVault::new(vault_dir, dummy_key)
-                .map_err(|e| e.to_string())
-                .and_then(|vault| vault.purge_expired(u64::from(max_age_days)))
-            {
-                Ok(purged) => IpcResponse {
-                    ok: true,
-                    payload: serde_json::json!({
-                        "purged_count": purged.len(),
-                        "purged_files": purged,
-                        "max_age_days": max_age_days,
-                        "source": "rust-service",
-                    }),
-                    error: None,
-                },
-                Err(err) => IpcResponse {
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some(err),
-                },
-            }
-        }
-        IpcRequest::ManageTrustedCertificate {
-            action,
-            thumbprint_sha256,
-            subject_cn,
-            enabled,
-        } => IpcResponse {
-            ok: true,
-            payload: serde_json::json!({
-                "action": action,
-                "thumbprint_sha256": thumbprint_sha256,
-                "subject_cn": subject_cn,
-                "enabled": enabled,
-                "pki_store": "Windows CertStore / isiSec TrustedPublishers",
-            }),
-            error: None,
-        },
+        };
+
+        let _ = set_service_status(
+            status_handle,
+            WinServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            exit_code,
+            0,
+            Duration::default(),
+        );
+        tracing::info!("Служба исиSec остановлена");
+        Ok(())
+    }
+
+    pub fn try_start_dispatcher() -> windows_service::Result<()> {
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+    }
+
+    pub async fn run_console_windows() -> Result<(), String> {
+        let paths = ServicePaths::windows_default();
+        let _log_guard = init_rotating_tracing(&paths.log_dir)?;
+        let state = Arc::new(ServiceState::initialize(paths)?);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("Получен Ctrl+C, выполняется остановка консольного сервера IPC");
+            let _ = shutdown_tx.send(true);
+        });
+
+        run_named_pipe_server(NAMED_PIPE_PATH, state, shutdown_rx, None).await
     }
 }
 
-fn bump_signature_version(current: &str) -> String {
-    if let Some((prefix, suffix)) = current.rsplit_once('-') {
-        if let Ok(num) = suffix.parse::<u32>() {
-            return format!("{}-{:02}", prefix, num + 1);
-        }
-    }
-    "2026.12.01-02".to_string()
-}
+#[cfg(not(windows))]
+async fn run_console_unix() -> Result<(), String> {
+    let base_dir = std::env::temp_dir().join("isisec_service_dev");
+    let paths = ServicePaths::in_base_dir(&base_dir);
+    let _log_guard = init_rotating_tracing(&paths.log_dir)?;
+    let state = Arc::new(ServiceState::initialize(paths)?);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-#[tokio::main]
-async fn main() {
-    // В Windows релизе запускается через windows_service::service_dispatcher::start("isiSecService", ffi_service_main)
-    // с правами NT AUTHORITY\SYSTEM и SDDL-защитой Named Pipe (D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU))
-    // и запретом SERVICE_STOP для непривилегированных пользователей (DACL самозащиты службы).
-    let engine = Arc::new(ScannerEngine::new());
-    let config = Arc::new(Mutex::new(ScanConfig::default()));
-    let sampler = Arc::new(Mutex::new(telemetry::ResourceSampler::new()));
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("Получен Ctrl+C, выполняется остановка IPC-сервера");
+        let _ = shutdown_tx.send(true);
+    });
 
-    println!(
-        "[исиSec Service] Служба готова. IPC канал: {} | Сигнатур SHA-256: {}",
-        NAMED_PIPE_PATH,
-        engine.sha256_db.len()
+    let socket_path = base_dir.join("isiSecCoreIPC.sock");
+    tracing::info!(
+        socket = %socket_path.display(),
+        pipe_alias = %NAMED_PIPE_PATH,
+        "Запущен локальный IPC-сервер разработки (non-Windows)"
     );
+    isisec_service::ipc::run_unix_ipc_server(
+        &socket_path,
+        state,
+        isisec_service::ipc::CallerIdentity::authenticated_user(std::process::id()),
+        shutdown_rx,
+        None,
+    )
+    .await
+}
 
-    let _ = (engine, config, sampler);
+fn main() {
+    let force_console = std::env::args().any(|a| a == "--console");
+
+    #[cfg(windows)]
+    {
+        if !force_console {
+            match windows_scm::try_start_dispatcher() {
+                Ok(()) => return,
+                Err(windows_service::Error::Winapi(ref io_err))
+                    if io_err.raw_os_error() == Some(1063) =>
+                {
+                    // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: запущено интерактивно из консоли
+                }
+                Err(err) => {
+                    eprintln!("[исиSec Service] Ошибка запуска SCM-диспетчера: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Тоkio runtime initialization");
+        if let Err(err) = rt.block_on(windows_scm::run_console_windows()) {
+            eprintln!("[исиSec Service] Ошибка консольного режима: {}", err);
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = force_console;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Tokio runtime initialization");
+        if let Err(err) = rt.block_on(run_console_unix()) {
+            eprintln!("[исиSec Service] Ошибка запуска: {}", err);
+            std::process::exit(1);
+        }
+    }
 }

@@ -3,18 +3,51 @@ import { contextBridge, ipcRenderer } from 'electron';
 export type TrayActionEvent =
   | { type: 'navigate'; section: string }
   | { type: 'toggle-setting'; key: string; value: boolean }
+  | { type: 'request-toggle-shield'; key: string; value: boolean }
   | { type: 'update-databases' };
 
 contextBridge.exposeInMainWorld('isiSecBridge', {
   getServiceStatus: () => ipcRenderer.invoke('isisec:service-call', 'GetStatus', {}),
   scanPath: (targetPath: string) =>
     ipcRenderer.invoke('isisec:service-call', 'ScanPath', { path: targetPath }),
-  restoreQuarantine: (id: string) =>
-    ipcRenderer.invoke('isisec:service-call', 'RestoreQuarantine', { id }),
+  restoreQuarantine: (id: string, pin?: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'RestoreQuarantine', { id, pin }),
   deleteQuarantine: (id: string) =>
     ipcRenderer.invoke('isisec:service-call', 'DeleteQuarantine', { id }),
   updateSettings: (settings: { sensitivity: string; dnd_mode: boolean; cloud_opt_in: boolean }) =>
     ipcRenderer.invoke('isisec:service-call', 'UpdateSettings', settings),
+  getTamperStatus: () => ipcRenderer.invoke('isisec:service-call', 'GetTamperStatus', {}),
+  configureTamperPin: (params: { currentPin?: string; newPin: string }) =>
+    ipcRenderer.invoke('isisec:service-call', 'ConfigureTamperPin', {
+      current_pin: params.currentPin,
+      new_pin: params.newPin,
+    }),
+  setTamperEnabled: (enabled: boolean, pin?: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'SetTamperEnabled', { enabled, pin }),
+  verifyTamperPin: (pin: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'VerifyTamperPin', { pin }),
+  setShieldState: (shield: string, enabled: boolean, pin?: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'SetShieldState', { shield, enabled, pin }),
+  getShieldStates: () => ipcRenderer.invoke('isisec:service-call', 'GetShieldStates', {}),
+  manageExclusion: (params: {
+    action: 'add' | 'remove';
+    kind: 'path' | 'sha256' | 'extension';
+    value: string;
+    pin?: string;
+  }) => ipcRenderer.invoke('isisec:service-call', 'ManageExclusion', params),
+  manageFirewallRule: (params: {
+    action: 'add' | 'remove' | 'toggle';
+    id: string;
+    name?: string;
+    direction?: 'inbound' | 'outbound';
+    protocol?: 'tcp' | 'udp' | 'any';
+    remoteHost?: string;
+    port?: number;
+    ruleAction?: 'allow' | 'block';
+    enabled: boolean;
+    pin?: string;
+  }) => ipcRenderer.invoke('isisec:service-call', 'ManageFirewallRule', params),
+  getSystemEvents: (limit = 50) => ipcRenderer.invoke('isisec:get-system-events', limit),
   minimizeToTray: () => ipcRenderer.invoke('isisec:minimize-to-tray'),
   syncTrayState: (state: {
     realtimeFsGuard: boolean;
@@ -41,8 +74,8 @@ contextBridge.exposeInMainWorld('isiSecBridge', {
     ipcRenderer.invoke('isisec:cloud-hash-check', sha256),
   getResourceMetrics: () => ipcRenderer.invoke('isisec:get-resource-metrics'),
   getDiskSmartHealth: () => ipcRenderer.invoke('isisec:get-disk-smart-health'),
-  playSoundAlert: (kind: 'threat' | 'scan_complete' | 'test', wavPath?: string) =>
-    ipcRenderer.invoke('isisec:play-sound-alert', { kind, wavPath }),
+  playSoundAlert: (kind: 'threat' | 'scan_complete' | 'test') =>
+    ipcRenderer.invoke('isisec:play-sound-alert', { kind }),
   setAutoUpdate: (enabled: boolean) => ipcRenderer.invoke('isisec:set-auto-update', enabled),
   checkSignatureUpdates: (currentVersion: string) =>
     ipcRenderer.invoke('isisec:check-signature-updates', currentVersion),

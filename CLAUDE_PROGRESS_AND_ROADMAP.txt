@@ -1,0 +1,326 @@
+================================================================================
+isiSec (исиSec) — ENGINEERING PROGRESS REPORT, ARCHITECTURE HANDOFF & NEXT
+FEATURE RECOMMENDATIONS (FOR TEAM LEADER & CLAUDE)
+Generated: 2026-12-05
+Workspace: Windows 10/11 Desktop Antivirus Suite + Web Management UI
+================================================================================
+
+1. EXECUTIVE SUMMARY
+--------------------------------------------------------------------------------
+We built "исиSec", a full-stack Windows 10/11 desktop antivirus and endpoint
+protection suite combining:
+  - A React 19 + TypeScript + Tailwind CSS v4 + Recharts management UI (src/)
+  - An Express + Vite server with Gemini AI report summarization (server.ts)
+  - An Electron desktop shell with Windows 11 Mica styling, System Tray, WMI
+    disk S.M.A.R.T. polling, PDF export, and Named Pipe IPC (app/electron/)
+  - A native 4-layer multithreaded Rust scan engine (engine/)
+  - A privileged Windows NT AUTHORITY\SYSTEM service scaffold (service/)
+  - An Ed25519 + SHA-256 signed threat database updater (updater/)
+  - A Chrome/Edge Manifest V3 local web-filter extension (extension/)
+  - A WiX Toolset v4 MSI installer pipeline (installer/)
+  - Full documentation with 11 live screenshots and 4 video artifacts (MP4+GIF)
+    in README.md and docs/media/.
+
+Current build health:
+  - `tsc --noEmit` (npm run lint): PASSING (0 errors)
+  - `vite build` (npm run build / compile_applet): PASSING (0 errors)
+  - Live runtime verified on http://localhost:3000 via Playwright Chromium.
+
+
+2. COMPLETED WORK & RECENT FEATURE MILESTONES
+--------------------------------------------------------------------------------
+Below is the chronological breakdown of everything implemented in the codebase,
+including the most recent dashboard, telemetry, S.M.A.R.T. hardware diagnostics,
+alerting, and documentation milestones:
+
+A. Core Desktop Antivirus Platform (Previously Established)
+  1) Navigation & Layout (`src/App.tsx`, `src/components/Sidebar.tsx`)
+     - 8 sections: Обзор защиты (`overview`), Сканирование (`scanner`),
+       Монитор и папки (`realtime`), Карантин (`quarantine`), Защита в вебе
+       (`web`), Отчёты и PDF (`reports`), Настройки (`settings`), Проект и код
+       (`architecture`).
+     - Manual Light/Dark Win 11 theme switcher + time-based automatic theme
+       scheduler (`themeMode: 'manual' | 'schedule'`).
+     - Simulated Windows System Tray overlay (`SystemTrayOverlay.tsx`) in browser
+       mode + native Electron `Tray` menu synced via `isisec:sync-tray-state`.
+
+  2) 4-Layer Threat Scanner (`src/components/ScannerView.tsx`,
+     `src/utils/scannerEngine.ts`, `engine/src/lib.rs`)
+     - Browser/Electron modes: Quick, Full, Custom Path, Uploaded File, and
+       in-memory EICAR standard test.
+     - 4 inspection stages:
+       * Layer 1: SHA-256 local signature lookup (64 KiB chunked streaming)
+       * Layer 2: YARA byte/pattern matching (Aho-Corasick in Rust, rules in JS)
+       * Layer 3: Heuristics + Shannon entropy (> 7.3 bit/byte flags packing),
+         double extension detection (.pdf.exe), PE/MZ header & suspicious WinAPI
+         patterns, Office macro flags
+       * Layer 4: Opt-in cloud SHA-256-only hash check (VirusTotal API v3 in
+         `app/electron/main.ts` & `engine/src/cloud_lookup.rs`).
+
+  3) Real-Time Shield & Ransomware Rollback (`src/components/RealtimeShieldView.tsx`,
+     `service/src/fs_watcher.rs`)
+     - Protected folders whitelist (`Документы`, `Рабочий стол`, `Изображения`),
+       trusted applications list, and behavioral ransomware rollback simulation
+       (`handleSimulateRansomwareRollback` in `src/App.tsx`).
+
+  4) Encrypted Quarantine Vault (`src/components/QuarantineView.tsx`,
+     `src/utils/quarantineRetention.ts`, `service/src/quarantine.rs`)
+     - AES-256-GCM vault concept with Recharts breakdown, VirusTotal SHA-256
+       lookup, "Restore & Exclude" false-positive workflow, and configurable
+       retention auto-purge (7/14/30/60/90 days).
+
+  5) Web Protection (`src/components/WebProtectionView.tsx`, `extension/`)
+     - Manifest V3 browser extension (`declarativeNetRequest` with `rules.json`),
+       custom domain blocklist, blocked-URL log, and interactive URL heuristic
+       checker.
+
+  6) Security Reports & AI Summary (`src/components/ReportsView.tsx`,
+     `src/components/ActivityHeatmapWidget.tsx`, `server.ts`)
+     - 14/30-day threat line chart (Recharts), day-of-week × time-of-day attack
+       heatmap, CSV export, native PDF export (`isisec:export-pdf`), and server
+       endpoint `POST /api/security-summary` calling `@google/genai`
+       (`gemini-4-hydrogen`) when `GEMINI_API_KEY` is configured.
+
+  7) Settings, Firewall, Notifications, Scheduler & PKI
+     - `FirewallSettingsSection.tsx`: WFP-style inbound app rule toggles and
+       custom `.exe`/port rule creation (`localStorage` + optional bridge call).
+     - `NotificationSettingsSection.tsx`: independent toggles for critical
+       sound alerts (`Win32 MessageBeep` via `soundAlerts.ts`), standard toasts,
+       and Windows tray popups, plus test triggers.
+     - `ScanScheduler.tsx`: daily/weekly frequency, time, weekdays, CPU quota
+       (10% / 15%), AC-power-only option, and Gaming DND deferral.
+     - `SettingsView.tsx` + `src/utils/pkiCertificates.ts`: path/SHA-256/extension
+       exclusions and trusted developer certificate store (.cer/.crt/.pem or
+       manual SHA-256 thumbprint).
+
+B. Recent Feature Additions (Latest Sprint)
+  1) Knowledge Center Widget (`src/components/KnowledgeCenterWidget.tsx`)
+     - Added to `DashboardView.tsx` with 3 core FAQ cards ("What to do on a
+       false positive?", "How to reduce CPU load during games?", "How to protect
+       folders from ransomware?") and direct deep-links to `quarantine`,
+       `settings`, and `realtime`.
+
+  2) Interactive 6-Step Dashboard Tour (`src/components/DashboardTourGuide.tsx`)
+     - Triggered via "Начать обучение" in `KnowledgeCenterWidget`.
+     - Highlights `#tour-hero`, `#tour-monitor`, `#tour-quarantine`,
+       `#tour-network-timeline`, `#tour-system-log`, and `#tour-shields` in
+       `DashboardView.tsx`, smooth-scrolls to targets, displays a 6-segment
+       progress bar, supports keyboard navigation (`ArrowLeft`, `ArrowRight`,
+       `Escape`), and offers direct section jump links.
+
+  3) Real-Time Process Network Traffic Chart (`src/components/ResourceMonitorWidget.tsx`)
+     - Added an interactive Recharts `AreaChart` inside System Monitor plotting
+       live incoming (`RX`), outgoing (`TX`), and anomalous/suspicious process
+       traffic (KB/s) on a 1.5s polling cadence, with stream filter pills
+       ("Все потоки", "Подозрительные", "RX / TX") and peak-process badges.
+
+  4) 30-Day Malware Threat Trend Widget (`src/components/ThreatTrend30dWidget.tsx`)
+     - Added interactive Recharts chart (`AreaChart` / `BarChart` switcher) to
+       `DashboardView.tsx` visualizing 30-day / 14-day / 7-day threat activity
+       across Files/YARA, Behavioral, and Web vectors with category filtering,
+       trend percentage delta, and peak-day callout.
+
+  5) Disk S.M.A.R.T. Diagnostics Modal + Hardware Telemetry (`src/components/DiskSmartReportModal.tsx`,
+     `src/utils/resourceMonitor.ts`, `app/electron/main.ts`, `src/types/antivirus.ts`)
+     - Added "Детальный отчёт диска" button in `ResourceMonitorWidget.tsx`.
+     - Extended Electron `isisec:get-disk-smart-health` handler to query
+       `Get-PhysicalDisk` + `Get-StorageReliabilityCounter` (and `Win32_DiskDrive`
+       fallback) via PowerShell for model, bus type, firmware, serial, capacity,
+       temperature, wear %, power-on hours, power cycles, read/write/uncorrectable
+       errors, and status.
+
+  6) S.M.A.R.T. CSV Export (`src/components/DiskSmartReportModal.tsx`)
+     - Added "Экспортировать в CSV" button generating a UTF-8 BOM `;`-delimited
+       spreadsheet containing drive metadata and all S.M.A.R.T. attribute rows
+       for external analysis in Excel/LibreOffice.
+
+  7) 30-Day Drive Temperature Chart (`src/components/DiskSmartReportModal.tsx`)
+     - Added interactive Recharts `AreaChart` tracking daily min/avg/max drive
+       temperatures with `30д / 14д / 7д` window toggles and a `65 °C`
+       warning `ReferenceLine`.
+
+  8) S.M.A.R.T. Critical Threshold Meters & Alert Dispatch to Event Center
+     - Added `assessSmartAttributeThreshold` & `buildSmartThresholdAlertPayload`
+       in `src/utils/resourceMonitor.ts` with thresholds:
+       * Temp: approaching >= 55 C, critical >= 65 C
+       * SSD Remaining Life (from wear): approaching <= 25%, critical <= 10%
+       * Power-On Hours: approaching >= 32,000 h, critical >= 40,000 h
+       * Reallocated Sectors: approaching >= 5, critical >= 10
+       * Uncorrectable Errors (`C6`): critical >= 1; Pending (`C5`): >= 2
+     - Highlights cards and attribute rows in red/amber with reserve meters and
+       adds "Требуют внимания" filter.
+     - Added `handleSmartThresholdAlert` in `src/App.tsx` + `'Превышен порог'`
+       outcome in `SystemLogEvent`, dispatching both automatic and manual test
+       alerts into the Event Center (`SystemLogWidget` + `EventTimelineWidget` +
+       user toast + critical sound alert).
+
+  9) Full README + Live Screenshots & Walkthrough Videos
+     - Created `README.md` with complete Russian documentation covering every
+       view, IPC handler, Rust crate, extension, and build step.
+     - Captured 11 live screenshots (`docs/media/01-*.png` through `11-*.png`)
+       and 2 interactive walkthrough videos converted to H.264 MP4 + GIF
+       (`docs/media/walkthrough-dashboard-smart.{mp4,gif}` and
+       `docs/media/walkthrough-protection-suite.{mp4,gif}`).
+
+
+3. HONEST TECHNICAL AUDIT: WHAT IS REAL VS. SIMULATED / INCOMPLETE RIGHT NOW
+--------------------------------------------------------------------------------
+So Claude and the Team Leader have an accurate engineering picture before
+planning the next sprint, note these key gaps verified directly in the repo:
+
+  1) Rust Service Named Pipe Loop Is Scaffolded, Not Serving Connections Yet
+     - File: `service/src/main.rs`
+     - `IpcRequest` and `handle_ipc_request()` exist for many commands, but
+       `main()` currently prints startup info and exits (`let _ = (engine, config, sampler);`).
+       It does not yet run `windows_service::service_dispatcher` or an async
+       Named Pipe accept loop (`\\.\pipe\isiSecCoreIPC`) with SDDL ACLs.
+
+  2) Missing/Partial Handlers Between React/Electron and Rust Service
+     - `app/electron/main.ts` invokes `sendServiceIpc('GetDiskSmartHealth', {})`,
+       but `IpcRequest` in `service/src/main.rs` has no `GetDiskSmartHealth`
+       variant yet (it falls back to Electron PowerShell WMI/telemetry).
+     - `src/App.tsx` calls `bridge?.setFirewallRule?.(...)`, which is not yet
+       exposed in `app/electron/preload.ts`, handled in `app/electron/main.ts`,
+       or backed by Windows Filtering Platform (`FwpmEngineOpen0`) in Rust.
+     - `PurgeExpiredQuarantine` in `service/src/main.rs` passes `dummy_key = [0u8; 32]`
+       instead of unsealing a Win32 DPAPI `LOCAL_SYSTEM` key.
+     - `RestoreQuarantine`, `DeleteQuarantine`, `SaveSchedule`, and
+       `ManageTrustedCertificate` currently return mock JSON acks in `main.rs`
+       rather than calling `service/src/quarantine.rs` or `service/src/db.rs`
+       (SQLite).
+     - `CheckSignatureUpdates` in `service/src/main.rs` bumps version strings
+       instead of invoking `updater/src/main.rs::verify_and_stage_update()` and
+       hot-reloading `Sha256Database` / `YaraEngine`.
+
+  3) Browser Preview Telemetry & Historical Baselines
+     - When running outside Windows Electron/Rust service (e.g. web preview on
+       port 3000), `src/utils/resourceMonitor.ts` and `ThreatTrend30dWidget.tsx`
+       and `DiskSmartReportModal.tsx` supplement browser APIs (`performance`,
+       `navigator`) with deterministic baseline curves (e.g., 29-day thermal
+       offsets `DAILY_THERMAL_OFFSETS` and `HISTORICAL_30D_BASELINE`) so charts
+       render meaningfully until historical telemetry is persisted in SQLite.
+
+  4) Browser Extension Is Isolated From the Desktop App
+     - `extension/` works via Chrome/Edge MV3 `declarativeNetRequest`, but does
+       not yet communicate via Native Messaging (`chrome.runtime.connectNative`)
+       with `isiSecService` to sync user-added blocklists or log blocked visits
+       into `App.tsx` / SQLite in real time.
+
+  5) Automated Test Coverage Gaps
+     - `engine/tests/eicar_and_heuristics.rs` covers Rust scanner basics, but the
+       React/TypeScript frontend (`src/`) currently has `tsc --noEmit` and
+       `vite build` checks only — no automated Vitest unit tests or CI Playwright
+       E2E regression suite yet.
+
+
+4. RECOMMENDED NEW FEATURES & NEXT SPRINT PRIORITIES (FOR TEAM LEADER REVIEW)
+--------------------------------------------------------------------------------
+Here are the highest-impact features to add next, ordered by engineering value
+and user risk reduction:
+
+[P0] 1. Live Rust Named Pipe Server + SQLite & DPAPI Wiring (Production Core)
+  Why: Turns the UI + Electron shell + Rust engine into a truly persistent,
+  end-to-end Windows security daemon.
+  Scope:
+  - Implement Tokio async Windows Named Pipe server on `\\.\pipe\isiSecCoreIPC`
+    in `service/src/main.rs` using `IpcRequest` / `handle_ipc_request` +
+    `windows-service` dispatcher.
+  - Persist quarantine metadata, scan schedules, firewall rules, exclusions,
+    and trusted PKI certificates in `service/src/db.rs` (SQLite) instead of
+    `localStorage`-only state.
+  - Seal/unseal the AES-256-GCM quarantine master key using Win32 DPAPI
+    (`CryptProtectData` / `CryptUnprotectData`).
+  - Wire `updater/src/main.rs` (`Ed25519 + SHA-256`) into `CheckSignatureUpdates`
+    to download, verify, stage, and hot-reload signatures.
+
+[P1] 2. Real-Time Process & Network Socket Telemetry + Historical S.M.A.R.T. DB
+  Why: Currently, the Recharts real-time traffic spike process names and 30-day
+  disk thermal history rely on fallback curves when not backed by persistent
+  telemetry.
+  Scope:
+  - Add a periodic telemetry collector in `service/src/telemetry.rs` sampling
+    real Win32 TCP/UDP connections (`GetExtendedTcpTable` / process PID map)
+    and disk S.M.A.R.T. readings every 15–60 minutes into SQLite.
+  - Add `GetDiskSmartHealth` + `GetDiskTempHistory` IPC commands so
+    `DiskSmartReportModal.tsx` graphs genuine historical drive temperatures.
+
+[P1] 3. Real Windows Filtering Platform (WFP) Firewall Enforcement
+  Why: `FirewallSettingsSection.tsx` already allows toggling/adding app rules,
+  and `App.tsx` already calls `bridge?.setFirewallRule`, so the UI contract is
+  90% ready.
+  Scope:
+  - Expose `setFirewallRule` in `app/electron/preload.ts` and `app/electron/main.ts`.
+  - Add `SetFirewallRule` IPC handler in `service/src/main.rs` managing WFP
+    filters (`FwpmEngineOpen0` / `FwpmFilterAdd0`) or `netsh advfirewall`
+    fallback under `LocalSystem`.
+
+[P2] 4. USB / Removable Drive Auto-Scanner & Background Scheduled Scan Runner
+  Why: Removable media remains a primary malware vector on Windows endpoints,
+  and users configure schedules in `ScanScheduler.tsx` expecting unattended
+  execution.
+  Scope:
+  - Detect volume mount / USB insertion (`WM_DEVICECHANGE` in Windows service or
+    Electron) and prompt or auto-scan newly mounted drives with the configured
+    CPU quota (<= 15%) and AC-power/Gaming-DND checks.
+  - Run a persistent scheduler tick in `service/` so scans execute even when
+    the Electron window is closed to tray/background.
+
+[P2] 5. Native Messaging Sync for Chrome/Edge Manifest V3 Extension
+  Why: Unifies `WebProtectionView.tsx` with `extension/background.js`.
+  Scope:
+  - Register a small Native Messaging Host manifest in `installer/isiSec.wxs`
+    so blocked URL events in Chrome/Edge appear live in `EventTimelineWidget`
+    and custom user blocklists from `WebProtectionView` push immediately into
+    Chrome `declarativeNetRequest` dynamic rules.
+
+[P2] 6. Tamper Protection PIN Lock & Windows Security Center (WSC) Integration
+  Why: Prevents local malware or unauthorized users from disabling real-time
+  shields, modifying exclusions, or exporting/restoring quarantined threats.
+  Scope:
+  - Add optional Argon2/PBKDF2 local admin PIN prompt before disabling shields,
+    adding exclusions, restoring files from quarantine, or changing firewall rules.
+  - Register antivirus status with Windows Security Center (`IWSCProductList`)
+    when packaged via `installer/isiSec.wxs`.
+
+[P3] 7. Quarantine Hex/Strings Safe Inspector + File Reputation Sandbox Preview
+  Why: Helps power users and admins evaluate suspicious detections before
+  clicking "Restore & Exclude".
+  Scope:
+  - Add a read-only modal inside `QuarantineView.tsx` showing PE sections,
+    imported Win32 DLLs/APIs, Shannon entropy per section, printable ASCII/UTF-16
+    strings, and YARA matched byte offsets from `engine/` without ever
+    decrypting/executing the file on disk.
+
+[P3] 8. Automated Test Suite (Vitest + Playwright E2E) & Multi-Drive S.M.A.R.T.
+  Why: Protects regressions across the 23 React components and supports systems
+  with multiple physical NVMe/SATA drives.
+  Scope:
+  - Add unit tests for `assessSmartAttributeThreshold`, `buildSmartThresholdAlertPayload`,
+    `scannerEngine.ts`, `scheduleUtils.ts`, and `quarantineRetention.ts`.
+  - Extend `GetDiskSmartHealth` + `DiskSmartReportModal.tsx` with a drive
+    selector dropdown (`Disk 0`, `Disk 1`, etc.) instead of `Select-Object -First 1`.
+
+
+5. KEY FILES REFERENCE FOR CLAUDE
+--------------------------------------------------------------------------------
+- State orchestration & event routing: `src/App.tsx`
+- Types & IPC contracts:               `src/types/antivirus.ts`
+- Dashboard & tour target anchors:     `src/components/DashboardView.tsx`
+- System monitor & network chart:      `src/components/ResourceMonitorWidget.tsx`
+- Disk S.M.A.R.T. modal & CSV/alerts:  `src/components/DiskSmartReportModal.tsx`
+- Threshold assessment helpers:        `src/utils/resourceMonitor.ts`
+- Knowledge Center & Guided Tour:      `src/components/KnowledgeCenterWidget.tsx`,
+                                       `src/components/DashboardTourGuide.tsx`
+- 30d threat chart & heatmap:          `src/components/ThreatTrend30dWidget.tsx`,
+                                       `src/components/ActivityHeatmapWidget.tsx`
+- Express + Gemini AI summary backend: `server.ts`
+- Electron desktop shell & WMI/Tray:   `app/electron/main.ts`, `app/electron/preload.ts`
+- Rust 4-layer engine:                 `engine/src/lib.rs`, `engine/src/heuristics.rs`,
+                                       `engine/src/yara_engine.rs`, `engine/src/sha256_db.rs`
+- Rust Windows service scaffold:       `service/src/main.rs`, `service/src/fs_watcher.rs`,
+                                       `service/src/quarantine.rs`, `service/src/db.rs`
+- Docs & captured media:               `README.md`, `docs/media/*`
+
+================================================================================
+END OF REPORT
+================================================================================

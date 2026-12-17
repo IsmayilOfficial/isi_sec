@@ -1,0 +1,29 @@
+{
+  "version": "2026.12.05-01",
+  "sequence": 1,
+  "sha256_entries": [
+    {
+      "sha256_hex": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+      "family": "EICAR-Standard-AntiVirus-Test-File",
+      "severity": "high"
+    },
+    {
+      "sha256_hex": "131f95c51cc819465fa1797f6ccacf9d494aaaff46fa3eac73ae63ffbdfd8267",
+      "family": "EICAR-Test-With-Trailing-Newline",
+      "severity": "high"
+    }
+  ],
+  "yara_rules": [
+    {
+      "name": "Suspicious_Certutil_Decode",
+      "description": "LOLBin Certutil Base64 Decode",
+      "severity": "medium",
+      "patterns": [
+        [99, 101, 114, 116, 117, 116, 105, 108],
+        [45, 100, 101, 99, 111, 100, 101]
+      ],
+      "min_matches": 2
+    }
+  ],
+  "yara_source": "rule Bundle_PS_Bypass {\n  meta:\n    description = \"Heuristic PowerShell ExecutionPolicy Bypass\"\n    severity = \"medium\"\n  strings:\n    $a = \"powershell\"\n    $b = \"-ExecutionPolicy Bypass\"\n  condition:\n    all of them\n}"
+}

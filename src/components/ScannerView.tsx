@@ -1,20 +1,25 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
+  Clock,
   Cpu,
+  FileCheck2,
   FileSearch,
   FolderSearch,
   HardDrive,
   Lock,
   Play,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Upload,
   Zap,
 } from 'lucide-react';
 import type {
   FileScanResult,
+  ScanDirectoryFinding,
+  ScanHistoryEntry,
   ScanMode,
   SensitivityLevel,
   TrustedPkiCertificate,
@@ -37,9 +42,31 @@ interface ScannerViewProps {
     filesChecked: number,
     threatsFound: number,
     durationSec: number,
+    details?: Pick<ScanHistoryEntry, 'targetPath' | 'directoryFindings'>,
   ) => void;
   autoTriggerQuick?: boolean;
   onConsumeAutoTrigger?: () => void;
+}
+
+function extractParentDirectory(filePath: string): string {
+  const normalized = filePath.replaceAll('/', '\\').trim();
+  const idx = normalized.lastIndexOf('\\');
+  if (idx > 2) return normalized.slice(0, idx);
+  return normalized || 'C:\\Users\\Пользователь\\Downloads';
+}
+
+function buildFindingsFromResults(results: FileScanResult[]): ScanDirectoryFinding[] {
+  const map = new Map<string, ScanDirectoryFinding>();
+  for (const item of results) {
+    const dir = extractParentDirectory(item.filePath);
+    const prev = map.get(dir) ?? { directory: dir, filesChecked: 0, threatsFound: 0 };
+    map.set(dir, {
+      directory: dir,
+      filesChecked: prev.filesChecked + 1,
+      threatsFound: prev.threatsFound + (item.verdict !== 'clean' ? 1 : 0),
+    });
+  }
+  return Array.from(map.values());
 }
 
 const SAMPLE_QUICK_PATHS = [
@@ -62,7 +89,11 @@ export function ScannerView({
   const [selectedMode, setSelectedMode] = useState<ScanMode>('quick');
   const [customPath, setCustomPath] = useState('D:\\Проекты\\Загрузки');
   const [isScanning, setIsScanning] = useState(false);
+  const [scanCancelled, setScanCancelled] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [filesScannedCount, setFilesScannedCount] = useState(0);
+  const [threatsDetectedCount, setThreatsDetectedCount] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [currentFile, setCurrentFile] = useState('');
   const [cpuUsage, setCpuUsage] = useState(0);
   const [results, setResults] = useState<FileScanResult[]>([]);
@@ -70,19 +101,34 @@ export function ScannerView({
   const cancelRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    if (!isScanning) return;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [isScanning]);
+
   const isExcluded = (path: string) =>
     exclusions.some((ex) => path.toLowerCase().includes(ex.toLowerCase()));
 
   const runSimulatedSystemScan = async (mode: ScanMode) => {
     setSelectedMode(mode);
     setIsScanning(true);
+    setScanCancelled(false);
     cancelRef.current = false;
     setProgress(0);
+    setFilesScannedCount(0);
+    setThreatsDetectedCount(0);
+    setElapsedSeconds(0);
     setResults([]);
 
     const start = performance.now();
     const totalSteps = mode === 'quick' ? 14 : mode === 'full' ? 28 : 10;
+    const totalFiles = mode === 'quick' ? 4280 : mode === 'full' ? 118400 : 840;
     const collected: FileScanResult[] = [];
+    let liveThreats = 0;
 
     for (let i = 1; i <= totalSteps; i++) {
       if (cancelRef.current) break;
@@ -94,29 +140,29 @@ export function ScannerView({
       setCurrentFile(samplePath);
       setCpuUsage(Number((8.4 + ((i * 1.3) % 5.8)).toFixed(1)));
       setProgress(Math.round((i / totalSteps) * 100));
+      setFilesScannedCount(Math.round((i / totalSteps) * totalFiles));
 
       if (!isExcluded(samplePath)) {
+        let newRes: FileScanResult | null = null;
         if (samplePath.endsWith('eicar.com.txt') && i === 4) {
           const sample = buildTestSampleBytes('eicar');
-          const res = await analyzeBufferFourLayers({
+          newRes = await analyzeBufferFourLayers({
             ...sample,
             sensitivity,
             cloudOptIn,
             trustedCertificates,
           });
-          collected.push(res);
         } else if (samplePath.endsWith('.pdf.exe') && i === 5) {
           const sample = buildTestSampleBytes('double_ext');
-          const res = await analyzeBufferFourLayers({
+          newRes = await analyzeBufferFourLayers({
             ...sample,
             sensitivity,
             cloudOptIn,
             trustedCertificates,
           });
-          collected.push(res);
         } else if (i === 1) {
           const clean = buildTestSampleBytes('clean');
-          const res = await analyzeBufferFourLayers({
+          newRes = await analyzeBufferFourLayers({
             fileName: samplePath.split('\\').pop() || clean.fileName,
             filePath: samplePath,
             bytes: clean.bytes,
@@ -124,7 +170,15 @@ export function ScannerView({
             cloudOptIn,
             trustedCertificates,
           });
-          collected.push(res);
+        }
+
+        if (newRes) {
+          collected.push(newRes);
+          if (newRes.verdict !== 'clean') {
+            liveThreats += 1;
+            setThreatsDetectedCount(liveThreats);
+          }
+          setResults([...collected]);
         }
       }
 
@@ -133,15 +187,23 @@ export function ScannerView({
 
     const durationSec = Math.max(1, Math.round((performance.now() - start) / 1000));
     const threatsCount = collected.filter((r) => r.verdict !== 'clean').length;
+    setElapsedSeconds(durationSec);
+    setThreatsDetectedCount(threatsCount);
     setResults(collected);
     setIsScanning(false);
     setCpuUsage(0);
 
     if (!cancelRef.current) {
+      setFilesScannedCount(totalFiles);
+      setProgress(100);
       const modeLabel =
         mode === 'quick' ? 'Быстрое' : mode === 'full' ? 'Полное' : 'Выборочное';
-      const totalFiles = mode === 'quick' ? 4280 : mode === 'full' ? 118400 : 840;
-      onRecordScanSession(modeLabel, totalFiles, threatsCount, durationSec);
+      onRecordScanSession(modeLabel, totalFiles, threatsCount, durationSec, {
+        targetPath: mode === 'custom' ? customPath : undefined,
+        directoryFindings: buildFindingsFromResults(collected),
+      });
+    } else {
+      setScanCancelled(true);
     }
   };
 
@@ -149,10 +211,19 @@ export function ScannerView({
     if (!fileList || fileList.length === 0) return;
     setSelectedMode('file');
     setIsScanning(true);
-    setProgress(15);
+    setScanCancelled(false);
+    cancelRef.current = false;
+    setProgress(0);
+    setFilesScannedCount(0);
+    setThreatsDetectedCount(0);
+    setElapsedSeconds(0);
 
+    const start = performance.now();
     const newResults: FileScanResult[] = [];
+    let liveThreats = 0;
+
     for (let i = 0; i < fileList.length; i++) {
+      if (cancelRef.current) break;
       const file = fileList[i];
       setCurrentFile(`Проводник → ${file.name}`);
       setCpuUsage(11.2);
@@ -166,14 +237,27 @@ export function ScannerView({
         trustedCertificates,
       });
       newResults.push(res);
+      if (res.verdict !== 'clean') {
+        liveThreats += 1;
+      }
+      setFilesScannedCount(i + 1);
+      setThreatsDetectedCount(liveThreats);
       setProgress(Math.round(((i + 1) / fileList.length) * 100));
+      setResults((prev) => [res, ...prev]);
     }
 
-    setResults((prev) => [...newResults, ...prev]);
+    const durationSec = Math.max(1, Math.round((performance.now() - start) / 1000));
+    setElapsedSeconds(durationSec);
     setIsScanning(false);
     setCpuUsage(0);
-    const threats = newResults.filter((r) => r.verdict !== 'clean').length;
-    onRecordScanSession('Файл (Проводник)', newResults.length, threats, 1);
+    if (!cancelRef.current) {
+      onRecordScanSession('Файл (Проводник)', newResults.length, liveThreats, durationSec, {
+        targetPath: newResults[0] ? extractParentDirectory(newResults[0].filePath) : undefined,
+        directoryFindings: buildFindingsFromResults(newResults),
+      });
+    } else {
+      setScanCancelled(true);
+    }
   };
 
   const handleRunTestSample = async (
@@ -181,7 +265,11 @@ export function ScannerView({
   ) => {
     setSelectedMode('file');
     setIsScanning(true);
-    setProgress(50);
+    setScanCancelled(false);
+    setProgress(35);
+    setFilesScannedCount(0);
+    setThreatsDetectedCount(0);
+    setElapsedSeconds(0);
     const sample = buildTestSampleBytes(kind);
     setCurrentFile(sample.filePath);
     setCpuUsage(9.6);
@@ -193,11 +281,18 @@ export function ScannerView({
       cloudOptIn,
       trustedCertificates,
     });
+    const threatFound = res.verdict === 'clean' ? 0 : 1;
     setResults((prev) => [res, ...prev]);
+    setFilesScannedCount(1);
+    setThreatsDetectedCount(threatFound);
+    setElapsedSeconds(1);
     setProgress(100);
     setIsScanning(false);
     setCpuUsage(0);
-    onRecordScanSession('Файл (Проводник)', 1, res.verdict === 'clean' ? 0 : 1, 1);
+    onRecordScanSession('Файл (Проводник)', 1, threatFound, 1, {
+      targetPath: extractParentDirectory(res.filePath),
+      directoryFindings: buildFindingsFromResults([res]),
+    });
   };
 
   return (
@@ -402,14 +497,33 @@ export function ScannerView({
           </div>
         )}
 
-        {/* Прогресс и ограничение нагрузки ЦП */}
-        {(isScanning || progress > 0) && (
-          <div className="pt-2 space-y-2 border-t border-slate-200/80 dark:border-slate-800">
+        {/* Прогресс, live-счётчики объектов и ограничение нагрузки ЦП */}
+        {(isScanning || progress > 0 || filesScannedCount > 0) && (
+          <div
+            className="pt-4 space-y-3.5 border-t border-slate-200/80 dark:border-slate-800"
+            aria-live="polite"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-mono text-slate-700 dark:text-slate-300 truncate max-w-xl">
-                {isScanning ? `Проверка: ${currentFile}` : 'Сканирование завершено'}
-              </span>
+              <div className="flex items-center gap-2 min-w-0">
+                {isScanning && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-[#0067C0] dark:bg-[#4CC2FF] animate-pulse shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="font-mono text-slate-700 dark:text-slate-300 truncate max-w-xl">
+                  {isScanning
+                    ? `Проверка: ${currentFile}`
+                    : scanCancelled
+                      ? 'Сканирование остановлено пользователем'
+                      : 'Сканирование завершено'}
+                </span>
+              </div>
               <div className="flex items-center gap-4 tabular-nums text-slate-500 dark:text-slate-400">
+                <span className="flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5" />
+                  {elapsedSeconds} с
+                </span>
                 <span className="flex items-center gap-1">
                   <Cpu className="w-3.5 h-3.5" />
                   ЦП: {isScanning ? `${cpuUsage}% / макс. 15%` : '0%'}
@@ -419,11 +533,63 @@ export function ScannerView({
                 </span>
               </div>
             </div>
-            <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+
+            <div
+              role="progressbar"
+              aria-label="Прогресс сканирования"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progress}
+              className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+            >
               <div
-                className="h-full bg-[#0067C0] dark:bg-[#4CC2FF] transition-all duration-150"
+                className={`h-full transition-all duration-150 ${
+                  threatsDetectedCount > 0
+                    ? 'bg-red-600 dark:bg-red-500'
+                    : !isScanning && progress === 100 && !scanCancelled
+                      ? 'bg-emerald-600 dark:bg-emerald-500'
+                      : 'bg-[#0067C0] dark:bg-[#4CC2FF]'
+                }`}
                 style={{ width: `${progress}%` }}
               />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#151820] px-4 py-2.5 flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                  <FileCheck2 className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF]" />
+                  <span>Проверено файлов</span>
+                </div>
+                <span className="text-base font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                  {filesScannedCount.toLocaleString('ru-RU')}
+                </span>
+              </div>
+
+              <div
+                className={`rounded-lg border px-4 py-2.5 flex items-center justify-between ${
+                  threatsDetectedCount > 0
+                    ? 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30'
+                    : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-[#151820]'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                  {threatsDetectedCount > 0 ? (
+                    <ShieldAlert className="w-4 h-4 text-red-600 dark:text-red-400" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>Обнаружено угроз</span>
+                </div>
+                <span
+                  className={`text-base font-semibold tabular-nums ${
+                    threatsDetectedCount > 0
+                      ? 'text-red-700 dark:text-red-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {threatsDetectedCount.toLocaleString('ru-RU')}
+                </span>
+              </div>
             </div>
           </div>
         )}

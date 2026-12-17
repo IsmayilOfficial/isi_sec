@@ -53,13 +53,23 @@ export async function checkSignatureUpdatesInBackground(
           updated: Boolean(p.updated ?? true),
           previousVersion: String(p.previous_version ?? p.previousVersion ?? currentVersion),
           newVersion: String(p.new_version ?? p.newVersion ?? incrementDbVersion(currentVersion)),
-          signaturesAdded: Number(p.signatures_added ?? p.signaturesAdded ?? 148),
+          signaturesAdded: Number(p.signatures_added ?? p.signaturesAdded ?? 0),
           signatureVerified: Boolean(p.signature_verified ?? p.signatureVerified ?? true),
           via: String(p.via ?? 'rust-service-updater'),
         };
       }
+      if (res && res.ok === false) {
+        return {
+          updated: false,
+          previousVersion: currentVersion,
+          newVersion: currentVersion,
+          signaturesAdded: 0,
+          signatureVerified: false,
+          via: 'rust-service-rejected',
+        };
+      }
     } catch {
-      // Переход на резервную проверку манифеста
+      // Переход на резервную проверку манифеста при недоступности Named Pipe
     }
   }
 

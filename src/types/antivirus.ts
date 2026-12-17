@@ -84,6 +84,12 @@ export interface CloudHashCheckResult {
   checkedAt: string;
 }
 
+export interface ScanDirectoryFinding {
+  directory: string;
+  filesChecked: number;
+  threatsFound: number;
+}
+
 export interface ScanHistoryEntry {
   id: string;
   date: string;
@@ -92,6 +98,8 @@ export interface ScanHistoryEntry {
   filesChecked: number;
   threatsFound: number;
   status: 'Завершено' | 'Угрозы изолированы' | 'Отменено';
+  targetPath?: string;
+  directoryFindings?: ScanDirectoryFinding[];
 }
 
 export interface ProtectedFolder {
@@ -318,3 +326,41 @@ export interface SmartThresholdAlertPayload {
   isSimulatedTest?: boolean;
   summary: string;
 }
+
+export type TamperErrorCode =
+  | 'PIN_REQUIRED'
+  | 'INVALID_PIN'
+  | 'TAMPER_LOCKED'
+  | 'VALIDATION_ERROR'
+  | 'UNAUTHORIZED'
+  | 'IPC_ERROR';
+
+export interface TamperStatus {
+  configured: boolean;
+  enabled: boolean;
+  lockedOut: boolean;
+  lockoutRemainingSecs: number;
+  failedAttempts: number;
+  freeAttemptsRemaining: number;
+  nextBackoffSecs: number;
+  kdf: string;
+  storage: string;
+  source: 'rust-service' | 'memory-preview';
+}
+
+export interface TamperOperationResult<T = unknown> {
+  ok: boolean;
+  payload?: T;
+  code?: TamperErrorCode | string;
+  message?: string;
+  status?: TamperStatus;
+}
+
+export interface TamperActionDescriptor {
+  title: string;
+  description: string;
+  target: string;
+  category: SystemEventCategory;
+  targetSection?: NavSection;
+}
+

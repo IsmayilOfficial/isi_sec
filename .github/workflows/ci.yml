@@ -1,0 +1,61 @@
+name: isiSec CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  frontend-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript lint and typecheck
+        run: npm run lint
+
+      - name: Build web bundle
+        run: npm run build
+
+  rust-security-and-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+            updater/target
+            service/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Validate and compile YARA & signature rules
+        run: cargo run --manifest-path updater/Cargo.toml -- validate-rules rules
+
+      - name: Run engine unit and heuristic tests
+        run: cargo test --manifest-path engine/Cargo.toml
+
+      - name: Run signed updater tests (Ed25519, downgrade, staging, rollback)
+        run: cargo test --manifest-path updater/Cargo.toml
+
+      - name: Run service IPC, quarantine, tamper and update hot-reload tests
+        run: cargo test --manifest-path service/Cargo.toml

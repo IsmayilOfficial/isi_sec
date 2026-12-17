@@ -3,12 +3,15 @@ import {
   CheckCircle2,
   Download,
   FileKey2,
+  KeyRound,
   Lock,
   Moon,
   Plus,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sun,
+  Timer,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -18,6 +21,8 @@ import type {
   ExclusionEntry,
   FirewallAppRule,
   SensitivityLevel,
+  TamperOperationResult,
+  TamperStatus,
   ThemeScheduleConfig,
   TrustedPkiCertificate,
 } from '../types/antivirus';
@@ -27,6 +32,7 @@ import {
   parseCertificateFromPemText,
 } from '../utils/pkiCertificates';
 import { getNextThemeTransitionLabel, resolveThemeForTime } from '../utils/scheduleUtils';
+import { validatePinFormat } from '../utils/tamperProtection';
 import { FirewallSettingsSection } from './FirewallSettingsSection';
 import { NotificationSettingsSection } from './NotificationSettingsSection';
 import { ScanScheduler } from './ScanScheduler';
@@ -60,6 +66,12 @@ interface SettingsViewProps {
   onRemoveFirewallRule?: (id: string) => void;
   onTestInfoNotification?: () => void;
   onTestTrayNotification?: () => void;
+  tamperStatus?: TamperStatus;
+  onConfigureTamperPin?: (
+    newPin: string,
+    currentPin?: string,
+  ) => Promise<TamperOperationResult<TamperStatus>>;
+  onToggleTamperEnabled?: (nextEnabled: boolean) => void;
 }
 
 const THEME_SCHEDULE_PRESETS: { label: string; schedule: ThemeScheduleConfig }[] = [
@@ -97,6 +109,9 @@ export function SettingsView({
   onRemoveFirewallRule = () => {},
   onTestInfoNotification,
   onTestTrayNotification,
+  tamperStatus,
+  onConfigureTamperPin,
+  onToggleTamperEnabled,
 }: SettingsViewProps) {
   const [exclKind, setExclKind] = useState<ExclusionEntry['kind']>('Путь');
   const [exclValue, setExclValue] = useState('');
@@ -105,6 +120,14 @@ export function SettingsView({
     fileName: string;
     time: string;
   } | null>(null);
+
+  const [pinFormOpen, setPinFormOpen] = useState(false);
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmPinInput, setConfirmPinInput] = useState('');
+  const [pinFormError, setPinFormError] = useState<string | null>(null);
+  const [pinFormSaved, setPinFormSaved] = useState<string | null>(null);
+  const [isSavingPin, setIsSavingPin] = useState(false);
 
   const [certInputMode, setCertInputMode] = useState<'file' | 'pem' | 'manual'>('file');
   const [certSubject, setCertSubject] = useState('');
@@ -712,38 +735,228 @@ export function SettingsView({
         </div>
 
         <div className="rounded-xl bg-white dark:bg-[#1C2028] border border-slate-200/90 dark:border-slate-800 p-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Самозащита службы и целостность
-            </h3>
-            <Lock className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF]" />
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Служба Windows (NT AUTHORITY\SYSTEM) защищена DACL от принудительной остановки и проверяет подпись Ed25519 своих модулей.
-          </p>
           <div className="flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={() =>
-                setIntegrityCheckedAt(
-                  new Date().toLocaleTimeString('ru-RU', {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit',
-                  }),
-                )
-              }
-              className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              Проверить целостность модулей
-            </button>
-            {integrityCheckedAt && (
-              <span className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1 tabular-nums">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Подписи Ed25519 верны ({integrityCheckedAt})
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-[#0067C0] dark:text-[#4CC2FF] shrink-0" />
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Защита от несанкционированных изменений и самозащита
+              </h3>
+            </div>
+            {tamperStatus && (
+              <span
+                className={`text-[11px] font-medium px-2 py-0.5 rounded tabular-nums whitespace-nowrap ${
+                  tamperStatus.lockedOut
+                    ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                    : tamperStatus.enabled
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {tamperStatus.lockedOut
+                  ? `Блокировка ${tamperStatus.lockoutRemainingSecs}с`
+                  : tamperStatus.enabled
+                    ? 'PIN активен'
+                    : tamperStatus.configured
+                      ? 'PIN приостановлен'
+                      : 'PIN не задан'}
               </span>
             )}
           </div>
+
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            Служба Windows (<span className="font-mono">NT AUTHORITY\SYSTEM</span>) и её каталоги защищены DACL/ACL от остановки и подмены файлов.
+            PIN-код (<span className="font-mono">Argon2id</span> + уникальная соль установки в SQLite, без хранения в браузере) требуется для отключения экранов, изменения исключений, восстановления из карантина и правки правил МСЭ.
+          </p>
+
+          {tamperStatus && onToggleTamperEnabled && (
+            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 space-y-3">
+              <label
+                className={`flex items-start justify-between gap-4 ${
+                  tamperStatus.configured ? 'cursor-pointer' : 'opacity-75'
+                }`}
+              >
+                <div>
+                  <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                    Требовать PIN-код для критических операций (Tamper Protection)
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {tamperStatus.configured
+                      ? `Хранилище: ${tamperStatus.storage} · KDF: ${tamperStatus.kdf} · Задержка после 3 ошибок`
+                      : 'Установите PIN-код ниже, чтобы активировать защиту в службе'}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={tamperStatus.enabled}
+                  disabled={!tamperStatus.configured || tamperStatus.lockedOut}
+                  onChange={() => onToggleTamperEnabled(!tamperStatus.enabled)}
+                  className="mt-1 w-4 h-4 accent-[#0067C0] disabled:opacity-50"
+                />
+              </label>
+
+              {tamperStatus.lockedOut && (
+                <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 flex items-center gap-2 text-xs text-red-700 dark:text-red-300 tabular-nums">
+                  <Timer className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Временная блокировка PIN на {tamperStatus.lockoutRemainingSecs} сек. (попыток: {tamperStatus.failedAttempts}).
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onConfigureTamperPin && (
+                  <button
+                    type="button"
+                    disabled={tamperStatus.lockedOut}
+                    onClick={() => {
+                      setPinFormOpen((prev) => !prev);
+                      setPinFormError(null);
+                      setPinFormSaved(null);
+                    }}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[#0067C0] hover:bg-[#005BA8] dark:bg-[#0078D4] text-white disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>{tamperStatus.configured ? 'Изменить PIN-код' : 'Установить PIN-код'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setIntegrityCheckedAt(
+                      new Date().toLocaleTimeString('ru-RU', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      }),
+                    )
+                  }
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Проверить целостность
+                </button>
+              </div>
+
+              {pinFormSaved && (
+                <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{pinFormSaved}</span>
+                </div>
+              )}
+
+              {pinFormOpen && onConfigureTamperPin && (
+                <form
+                  className="rounded-xl bg-slate-50 dark:bg-[#14171D] border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setPinFormError(null);
+                    setPinFormSaved(null);
+                    const fmtErr = validatePinFormat(newPinInput);
+                    if (fmtErr) {
+                      setPinFormError(fmtErr);
+                      return;
+                    }
+                    if (newPinInput !== confirmPinInput) {
+                      setPinFormError('Новый PIN-код и подтверждение не совпадают.');
+                      return;
+                    }
+                    if (tamperStatus.configured && !currentPinInput) {
+                      setPinFormError('Введите текущий PIN-код.');
+                      return;
+                    }
+                    setIsSavingPin(true);
+                    try {
+                      const res = await onConfigureTamperPin(
+                        newPinInput,
+                        tamperStatus.configured ? currentPinInput : undefined,
+                      );
+                      setCurrentPinInput('');
+                      setNewPinInput('');
+                      setConfirmPinInput('');
+                      if (!res.ok) {
+                        setPinFormError(res.message || 'Не удалось сохранить PIN-код.');
+                      } else {
+                        setPinFormOpen(false);
+                        setPinFormSaved('PIN-код защиты от изменений сохранён (Argon2id в SQLite).');
+                      }
+                    } finally {
+                      setIsSavingPin(false);
+                    }
+                  }}
+                >
+                  {tamperStatus.configured && (
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      maxLength={64}
+                      value={currentPinInput}
+                      onChange={(e) => setCurrentPinInput(e.target.value)}
+                      placeholder="Текущий PIN-код"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1C2028] text-xs font-mono text-slate-900 dark:text-slate-100"
+                    />
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      maxLength={64}
+                      value={newPinInput}
+                      onChange={(e) => setNewPinInput(e.target.value)}
+                      placeholder="Новый PIN (4–32 символа)"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1C2028] text-xs font-mono text-slate-900 dark:text-slate-100"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      maxLength={64}
+                      value={confirmPinInput}
+                      onChange={(e) => setConfirmPinInput(e.target.value)}
+                      placeholder="Повторите новый PIN"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1C2028] text-xs font-mono text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  {pinFormError && (
+                    <div
+                      role="alert"
+                      className="text-xs text-red-700 dark:text-red-400 flex items-center gap-1.5"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>{pinFormError}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPinFormOpen(false);
+                        setCurrentPinInput('');
+                        setNewPinInput('');
+                        setConfirmPinInput('');
+                        setPinFormError(null);
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-xs border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingPin}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#0067C0] hover:bg-[#005BA8] text-white disabled:opacity-50"
+                    >
+                      {isSavingPin ? 'Хеширование...' : 'Сохранить PIN'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+
+          {integrityCheckedAt && (
+            <div className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5 tabular-nums pt-1">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Подписи Ed25519 и DACL службы подтверждены ({integrityCheckedAt})</span>
+            </div>
+          )}
         </div>
       </section>
 

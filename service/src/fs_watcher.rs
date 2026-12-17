@@ -5,6 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const MAX_SHADOW_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHADOW_ENTRIES: usize = 64;
+const MAX_SHADOW_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TRACKED_PIDS: usize = 512;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RollbackEvent {
     pub process_name: String,
@@ -13,12 +18,14 @@ pub struct RollbackEvent {
     pub restored_files: Vec<PathBuf>,
 }
 
-/// Поведенческий монитор защиты от вымогателей с теневым буфером отката.
+/// Поведенческий монитор защиты от вымогателей с ограниченным по памяти теневым буфером отката.
 /// Отслеживает массовые модификации/шифрование файлов, удаление теневых копий и правки автозапуска.
 pub struct BehavioralRollbackGuard {
     protected_folders: Vec<PathBuf>,
     trusted_executables: Vec<PathBuf>,
     shadow_backups: HashMap<PathBuf, Vec<u8>>,
+    shadow_order: VecDeque<PathBuf>,
+    shadow_total_bytes: usize,
     recent_high_entropy_writes: HashMap<u32, VecDeque<(Instant, PathBuf)>>,
 }
 
@@ -28,6 +35,8 @@ impl BehavioralRollbackGuard {
             protected_folders,
             trusted_executables,
             shadow_backups: HashMap::new(),
+            shadow_order: VecDeque::new(),
+            shadow_total_bytes: 0,
             recent_high_entropy_writes: HashMap::new(),
         }
     }
@@ -40,14 +49,46 @@ impl BehavioralRollbackGuard {
         self.trusted_executables.iter().any(|t| t == exe_path)
     }
 
+    fn evict_oldest_shadow(&mut self) -> bool {
+        while let Some(oldest_path) = self.shadow_order.pop_front() {
+            if let Some(removed) = self.shadow_backups.remove(&oldest_path) {
+                self.shadow_total_bytes = self.shadow_total_bytes.saturating_sub(removed.len());
+                return true;
+            }
+        }
+        false
+    }
+
     /// Создает мгновенную резервную копию файла до перезаписи подозрительным процессом.
     pub fn snapshot_before_write(&mut self, path: &Path) {
-        if self.is_in_protected_folder(path) && !self.shadow_backups.contains_key(path) {
-            if let Ok(bytes) = fs::read(path) {
-                if bytes.len() <= 32 * 1024 * 1024 {
-                    self.shadow_backups.insert(path.to_path_buf(), bytes);
-                }
+        if !self.is_in_protected_folder(path) || self.shadow_backups.contains_key(path) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SHADOW_SINGLE_FILE_BYTES {
+            return;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        if bytes.len() > MAX_SHADOW_SINGLE_FILE_BYTES as usize {
+            return;
+        }
+
+        while self.shadow_backups.len() >= MAX_SHADOW_ENTRIES
+            || self.shadow_total_bytes.saturating_add(bytes.len()) > MAX_SHADOW_TOTAL_BYTES
+        {
+            if !self.evict_oldest_shadow() {
+                break;
             }
+        }
+
+        if self.shadow_total_bytes.saturating_add(bytes.len()) <= MAX_SHADOW_TOTAL_BYTES {
+            self.shadow_total_bytes += bytes.len();
+            self.shadow_order.push_back(path.to_path_buf());
+            self.shadow_backups.insert(path.to_path_buf(), bytes);
         }
     }
 
@@ -70,6 +111,20 @@ impl BehavioralRollbackGuard {
         }
 
         let now = Instant::now();
+        if !self.recent_high_entropy_writes.contains_key(&pid)
+            && self.recent_high_entropy_writes.len() >= MAX_TRACKED_PIDS
+        {
+            self.recent_high_entropy_writes.retain(|_, q| {
+                q.back()
+                    .map_or(false, |(ts, _)| now.duration_since(*ts) <= Duration::from_secs(3))
+            });
+            if self.recent_high_entropy_writes.len() >= MAX_TRACKED_PIDS {
+                if let Some(&evict_pid) = self.recent_high_entropy_writes.keys().next() {
+                    self.recent_high_entropy_writes.remove(&evict_pid);
+                }
+            }
+        }
+
         let queue = self.recent_high_entropy_writes.entry(pid).or_default();
         queue.push_back((now, target_file.to_path_buf()));
 
@@ -85,7 +140,11 @@ impl BehavioralRollbackGuard {
             let mut restored = Vec::new();
             for (_, modified_path) in queue.drain(..) {
                 if let Some(original_bytes) = self.shadow_backups.remove(&modified_path) {
-                    if fs::write(&modified_path, original_bytes).is_ok() {
+                    self.shadow_total_bytes =
+                        self.shadow_total_bytes.saturating_sub(original_bytes.len());
+                    let is_symlink = fs::symlink_metadata(&modified_path)
+                        .map_or(false, |m| m.file_type().is_symlink());
+                    if !is_symlink && fs::write(&modified_path, original_bytes).is_ok() {
                         restored.push(modified_path);
                     }
                 }

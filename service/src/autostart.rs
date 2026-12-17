@@ -17,8 +17,23 @@ pub fn build_autostart_command(exe_path: &Path, start_minimized: bool) -> Result
     let normalized = exe_path
         .to_str()
         .ok_or_else(|| "Некорректная кодировка пути к исполняемому файлу".to_string())?;
-    if normalized.contains('"') || normalized.contains('&') || normalized.contains('|') {
+    if normalized.is_empty()
+        || normalized.len() > 260
+        || normalized.starts_with(r"\\")
+        || normalized.contains("..")
+    {
+        return Err("Недопустимый путь автозапуска".into());
+    }
+    let forbidden = ['"', '\'', '&', '|', ';', '$', '%', '<', '>', '`', '\r', '\n', '\0'];
+    if normalized.chars().any(|c| c.is_control() || forbidden.contains(&c)) {
         return Err("Недопустимые символы в пути автозапуска".into());
+    }
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(false, |ext| ext.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err("Автозапуск разрешён только для .exe файла".into());
     }
     if start_minimized {
         Ok(format!("\"{}\" --minimized", normalized))
@@ -168,7 +183,7 @@ pub fn get_windows_autostart() -> AutostartStatus {
         let _ = RegCloseKey(hkey);
 
         if query_res.is_ok() {
-            let units = (bytes_len as usize) / std::mem::size_of::<u16>();
+            let units = ((bytes_len as usize) / std::mem::size_of::<u16>()).min(buf.len());
             let cmd = String::from_utf16_lossy(&buf[..units])
                 .trim_end_matches('\0')
                 .to_string();

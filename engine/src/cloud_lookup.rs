@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +22,56 @@ pub struct VirusTotalHashReport {
     pub summary: String,
 }
 
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4 == Ipv4Addr::new(100, 64, 0, 1)
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_cloud_endpoint(endpoint_url: &str) -> Result<reqwest::Url, String> {
+    let parsed =
+        reqwest::Url::parse(endpoint_url).map_err(|_| "Некорректный URL облачного сервиса".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Облачный запрос разрешён только по протоколу HTTPS".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("В URL облачного сервиса запрещены учётные данные".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("В URL облачного сервиса отсутствует имя хоста".into());
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err("Локальные и внутренние адреса в облачном endpoint запрещены (SSRF protection)".into());
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err("Приватные, loopback и link-local IP запрещены в облачном endpoint".into());
+        }
+    }
+    Ok(parsed)
+}
+
 /// Слой 4: Опциональная облачная проверка репутации хеша.
 /// Конфиденциальность: по умолчанию отключена; при включении отправляется ТОЛЬКО SHA-256 хеш (никогда сам файл).
 pub fn lookup_hash_reputation(
@@ -32,19 +83,26 @@ pub fn lookup_hash_reputation(
         return Ok(None);
     }
 
+    let clean_hash = sha256_hex.trim().to_ascii_lowercase();
+    if clean_hash.len() != 64 || !clean_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Некорректный SHA-256 хеш".into());
+    }
+    let safe_url = validate_cloud_endpoint(endpoint_url)?;
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3))
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
     let payload = serde_json::json!({
-        "sha256": sha256_hex,
+        "sha256": clean_hash,
         "client": "isiSec-desktop",
     });
 
     let resp = client
-        .post(endpoint_url)
+        .post(safe_url)
         .json(&payload)
         .send()
         .map_err(|e| format!("Ошибка облачного запроса: {}", e))?;
@@ -68,6 +126,7 @@ pub fn lookup_virustotal_v3(sha256_hex: &str, api_key: &str) -> Result<VirusTota
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 

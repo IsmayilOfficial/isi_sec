@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
@@ -7,7 +8,7 @@ use std::path::Path;
 /// Размер блока для потокового чтения файла (64 КиБ) без перегрузки ОЗУ.
 pub const CHUNK_SIZE_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreatHashEntry {
     pub sha256_hex: String,
     pub family: String,
@@ -15,7 +16,7 @@ pub struct ThreatHashEntry {
 }
 
 /// Локальная база SHA-256 хешей известных угроз.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Sha256Database {
     entries: HashMap<[u8; 32], ThreatHashEntry>,
     pub version: String,
@@ -34,21 +35,62 @@ impl Sha256Database {
             "EICAR-Test-File",
             "critical",
         );
-        // Демонстрационная сигнатура образца шифровальщика
-        db.insert_hex(
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855_invalid_skip",
-            "Ignore",
-            "low",
-        );
         db
     }
 
+    /// Строгая сборка и валидация базы SHA-256 из пакета обновлений перед атомарной заменой.
+    pub fn from_entries(version: String, entries: Vec<ThreatHashEntry>) -> Result<Self, String> {
+        let clean_ver = version.trim();
+        if clean_ver.is_empty() {
+            return Err("Версия базы SHA-256 не может быть пустой".into());
+        }
+        if entries.is_empty() {
+            return Err("Пакет базы SHA-256 должен содержать хотя бы одну запись".into());
+        }
+
+        let mut map = HashMap::with_capacity(entries.len());
+        for (idx, item) in entries.into_iter().enumerate() {
+            let norm_hex = item.sha256_hex.trim().to_ascii_lowercase();
+            let digest = decode_sha256_hex(&norm_hex).ok_or_else(|| {
+                format!(
+                    "Некорректный SHA-256 хеш в записи #{}: '{}'",
+                    idx, item.sha256_hex
+                )
+            })?;
+            let family = item.family.trim().to_string();
+            if family.is_empty() {
+                return Err(format!("Пустое имя семейства угроз в записи #{}", idx));
+            }
+            let severity = item.severity.trim().to_ascii_lowercase();
+            if !matches!(severity.as_str(), "low" | "medium" | "high" | "critical") {
+                return Err(format!(
+                    "Недопустимый уровень критичности '{}' в записи #{}",
+                    item.severity, idx
+                ));
+            }
+            map.insert(
+                digest,
+                ThreatHashEntry {
+                    sha256_hex: norm_hex,
+                    family,
+                    severity,
+                },
+            );
+        }
+
+        Ok(Self {
+            entries: map,
+            version: clean_ver.to_string(),
+        })
+    }
+
     pub fn insert_hex(&mut self, hex_str: &str, family: &str, severity: &str) {
-        if let Some(bytes) = decode_sha256_hex(hex_str) {
+        let norm = hex_str.trim().to_ascii_lowercase();
+        if let Some(bytes) = decode_sha256_hex(&norm) {
             self.entries.insert(
                 bytes,
                 ThreatHashEntry {
-                    sha256_hex: hex_str.to_ascii_lowercase(),
+                    sha256_hex: norm,
                     family: family.to_string(),
                     severity: severity.to_string(),
                 },
@@ -62,6 +104,14 @@ impl Sha256Database {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &ThreatHashEntry> {
+        self.entries.values()
     }
 }
 
