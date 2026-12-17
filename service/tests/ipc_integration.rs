@@ -464,6 +464,7 @@ async fn test_authenticated_user_whitelist_and_privileged_rejection() {
     // Разрешённые низкорисковые команды работают
     for req in [
         IpcRequest::GetStatus,
+        IpcRequest::ListQuarantine,
         IpcRequest::GetAutostart,
         IpcRequest::GetSchedule,
         IpcRequest::GetResourceMetrics,
@@ -481,6 +482,11 @@ async fn test_authenticated_user_whitelist_and_privileged_rejection() {
 
     // Привилегированные команды обязаны быть отклонены с кодом UNAUTHORIZED
     let privileged_reqs = vec![
+        IpcRequest::QuarantineFile {
+            path: base.join("sample.txt").to_string_lossy().to_string(),
+            threat_name: Some("EICAR-Test-File".into()),
+            detection_layer: Some("SHA-256".into()),
+        },
         IpcRequest::RestoreQuarantine {
             id: "item-123".into(),
             pin: None,
@@ -1313,3 +1319,534 @@ async fn signed_signature_update_hot_reloads_engine_preserves_inflight_scans_and
     server_scan.await.unwrap();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn test_quarantine_file_list_restore_and_delete_eicar_roundtrip() {
+    let base = temp_test_dir("quarantine_roundtrip");
+    let state = Arc::new(ServiceState::initialize(ServicePaths::in_base_dir(&base)).unwrap());
+    let (mut client, shutdown_tx, server_task) =
+        spawn_duplex_server(Arc::clone(&state), CallerIdentity::administrator(8181));
+
+    // Безопасный тестовый файл EICAR и безвредный документ
+    let eicar_bytes =
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec();
+    let doc_bytes = b"benign user document for purge verification".to_vec();
+    let samples_dir = base.join("samples");
+    fs::create_dir_all(&samples_dir).unwrap();
+    let eicar_path = samples_dir.join("eicar_test.txt");
+    let doc_path = samples_dir.join("removable_test.txt");
+    fs::write(&eicar_path, &eicar_bytes).unwrap();
+    fs::write(&doc_path, &doc_bytes).unwrap();
+
+    // 1. Помещение EICAR в карантин через IPC
+    let q1 = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: eicar_path.to_string_lossy().to_string(),
+            threat_name: Some("EICAR-Test-File".into()),
+            detection_layer: Some("SHA-256".into()),
+        },
+    )
+    .await;
+    assert!(q1.ok, "QuarantineFile failed: {:?}", q1.error);
+    assert_eq!(q1.payload["encrypted_alg"], "AES-256-GCM");
+    let q1_id = q1.payload["item"]["id"].as_str().unwrap().to_string();
+    let q1_vault = PathBuf::from(q1.payload["item"]["vault_file"].as_str().unwrap());
+    assert!(!eicar_path.exists(), "Original file must be moved into vault");
+    assert!(q1_vault.exists(), "Encrypted .isq container must exist");
+    let encrypted_blob = fs::read(&q1_vault).unwrap();
+    assert!(
+        !encrypted_blob.windows(12).any(|w| w == b"X5O!P%@AP[4\\"),
+        "Vault payload must be encrypted and not store plaintext EICAR"
+    );
+
+    // 2. Помещение второго безвредного тестового файла
+    let q2 = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: doc_path.to_string_lossy().to_string(),
+            threat_name: Some("Test.Sample.Doc".into()),
+            detection_layer: Some("Эвристика".into()),
+        },
+    )
+    .await;
+    assert!(q2.ok, "Second QuarantineFile failed: {:?}", q2.error);
+    let q2_id = q2.payload["item"]["id"].as_str().unwrap().to_string();
+    let q2_vault = PathBuf::from(q2.payload["item"]["vault_file"].as_str().unwrap());
+    assert!(!doc_path.exists());
+
+    // 3. Проверка отклонения недопустимых входных данных
+    let missing_resp = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: samples_dir.join("missing.bin").to_string_lossy().to_string(),
+            threat_name: None,
+            detection_layer: None,
+        },
+    )
+    .await;
+    assert!(!missing_resp.ok);
+    assert_eq!(missing_resp.error_detail.unwrap().code, "NOT_FOUND");
+
+    let self_vault_resp = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: q1_vault.to_string_lossy().to_string(),
+            threat_name: None,
+            detection_layer: None,
+        },
+    )
+    .await;
+    assert!(!self_vault_resp.ok);
+    assert_eq!(self_vault_resp.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    let protected_resp = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: r"C:\Windows\System32\notepad.exe".into(),
+            threat_name: None,
+            detection_layer: None,
+        },
+    )
+    .await;
+    assert!(!protected_resp.ok);
+    assert_eq!(protected_resp.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    let ctrl_meta_resp = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: doc_path.to_string_lossy().to_string(),
+            threat_name: Some("Bad\nName".into()),
+            detection_layer: None,
+        },
+    )
+    .await;
+    assert!(!ctrl_meta_resp.ok);
+    assert_eq!(ctrl_meta_resp.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    // 4. ListQuarantine возвращает оба изолированных объекта и события аудита
+    let listed = send_ipc(&mut client, &IpcRequest::ListQuarantine).await;
+    assert!(listed.ok, "ListQuarantine failed: {:?}", listed.error);
+    let items = listed.payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let events = listed.payload["events"].as_array().unwrap();
+    assert!(events.len() >= 2);
+
+    // 5. Восстановление EICAR из карантина с проверкой побайтного совпадения
+    let restored = send_ipc(
+        &mut client,
+        &IpcRequest::RestoreQuarantine {
+            id: q1_id.clone(),
+            pin: None,
+        },
+    )
+    .await;
+    assert!(restored.ok, "RestoreQuarantine failed: {:?}", restored.error);
+    assert_eq!(restored.payload["status"], "restored");
+    assert_eq!(fs::read(&eicar_path).unwrap(), eicar_bytes);
+    assert!(!q1_vault.exists());
+
+    let after_restore_list = send_ipc(&mut client, &IpcRequest::ListQuarantine).await;
+    assert_eq!(after_restore_list.payload["items"].as_array().unwrap().len(), 1);
+
+    // 6. Безвозвратное удаление второго объекта + проверка CONFLICT при повторном удалении
+    let deleted = send_ipc(
+        &mut client,
+        &IpcRequest::DeleteQuarantine { id: q2_id.clone() },
+    )
+    .await;
+    assert!(deleted.ok, "DeleteQuarantine failed: {:?}", deleted.error);
+    assert_eq!(deleted.payload["status"], "deleted");
+    assert!(!q2_vault.exists());
+
+    let duplicate_delete = send_ipc(
+        &mut client,
+        &IpcRequest::DeleteQuarantine { id: q2_id },
+    )
+    .await;
+    assert!(!duplicate_delete.ok);
+    assert_eq!(duplicate_delete.error_detail.unwrap().code, "CONFLICT");
+
+    let empty_list = send_ipc(&mut client, &IpcRequest::ListQuarantine).await;
+    assert_eq!(empty_list.payload["items"].as_array().unwrap().len(), 0);
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn test_stage3_quick_scan_user_folders_live_progress_and_cancel_over_ipc() {
+    use isisec_service::ipc::quick_scan_roots_for_user_profile;
+
+    let base = temp_test_dir("stage3_scan");
+    let user_profile = base.join("UserProfile");
+    let custom_temp = base.join("UserTemp");
+    let downloads = user_profile.join("Downloads");
+    let desktop = user_profile.join("Desktop");
+    let startup = user_profile
+        .join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup");
+
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&desktop).unwrap();
+    fs::create_dir_all(&custom_temp).unwrap();
+    fs::create_dir_all(&startup).unwrap();
+
+    // Проверим helper построения папок профиля пользователя
+    let resolved_roots = quick_scan_roots_for_user_profile(&user_profile, Some(&custom_temp));
+    assert_eq!(resolved_roots.len(), 4);
+    assert!(resolved_roots.contains(&downloads));
+    assert!(resolved_roots.contains(&desktop));
+    assert!(resolved_roots.contains(&custom_temp));
+    assert!(resolved_roots.contains(&startup));
+
+    let eicar_bytes =
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    fs::write(downloads.join("eicar_dl.txt"), eicar_bytes).unwrap();
+    fs::write(desktop.join("notes_desktop.txt"), b"Clean desktop document.").unwrap();
+    fs::write(custom_temp.join("tmp_cache.log"), b"Temporary harmless cache file.").unwrap();
+    fs::write(startup.join("eicar_startup.txt"), eicar_bytes).unwrap();
+
+    let state = Arc::new(ServiceState::initialize(ServicePaths::in_base_dir(&base)).unwrap());
+    // Обычный аутентифицированный пользователь может запускать и отменять сканирование
+    let (mut client, shutdown_tx, server_task) =
+        spawn_duplex_server(Arc::clone(&state), CallerIdentity::authenticated_user(5150));
+
+    // 1. Валидация некорректных параметров StartScan / GetScanProgress / CancelScan
+    let bad_mode = send_ipc(
+        &mut client,
+        &IpcRequest::StartScan {
+            mode: "bogus_mode".into(),
+            path: None,
+            user_roots: None,
+        },
+    )
+    .await;
+    assert!(!bad_mode.ok);
+    assert_eq!(bad_mode.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    let traversal_root = send_ipc(
+        &mut client,
+        &IpcRequest::StartScan {
+            mode: "quick".into(),
+            path: None,
+            user_roots: Some(vec![r"C:\Users\..\Windows".into()]),
+        },
+    )
+    .await;
+    assert!(!traversal_root.ok);
+    assert_eq!(traversal_root.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    let missing_job = send_ipc(
+        &mut client,
+        &IpcRequest::GetScanProgress {
+            scan_id: "00000000-0000-0000-0000-000000000000".into(),
+        },
+    )
+    .await;
+    assert!(!missing_job.ok);
+    assert_eq!(missing_job.error_detail.unwrap().code, "NOT_FOUND");
+
+    // 2. Быстрое сканирование по 4 папкам (Downloads, Desktop, Temp, Startup) + живой прогресс
+    let start_resp = send_ipc(
+        &mut client,
+        &IpcRequest::StartScan {
+            mode: "quick".into(),
+            path: None,
+            user_roots: Some(
+                resolved_roots
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+            ),
+        },
+    )
+    .await;
+    assert!(start_resp.ok, "StartScan quick failed: {:?}", start_resp.error);
+    let scan_id = start_resp.payload["scan_id"].as_str().unwrap().to_string();
+    assert_eq!(start_resp.payload["mode"], "quick");
+    assert_eq!(start_resp.payload["target_roots"].as_array().unwrap().len(), 4);
+
+    let mut final_progress = None;
+    for _ in 0..100 {
+        let prog = send_ipc(
+            &mut client,
+            &IpcRequest::GetScanProgress {
+                scan_id: scan_id.clone(),
+            },
+        )
+        .await;
+        assert!(prog.ok, "GetScanProgress failed: {:?}", prog.error);
+        let status = prog.payload["status"].as_str().unwrap();
+        if status == "completed" {
+            final_progress = Some(prog.payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let summary = final_progress.expect("Quick scan should complete in time");
+    assert_eq!(summary["total_files"], 4);
+    assert_eq!(summary["files_scanned"], 4);
+    assert_eq!(summary["threats_found"], 2);
+    assert_eq!(summary["progress_percent"], 100);
+    assert_eq!(summary["directory_findings"].as_array().unwrap().len(), 4);
+
+    // 3. Проверка отмены (CancelScan) на большем наборе файлов
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.max_cpu_percent = 5.0;
+    }
+    let cancel_dir = base.join("cancel_batch");
+    fs::create_dir_all(&cancel_dir).unwrap();
+    for i in 0..350 {
+        fs::write(
+            cancel_dir.join(format!("batch_{:03}.txt", i)),
+            vec![b'A'; 32 * 1024],
+        )
+        .unwrap();
+    }
+
+    let start_cancel = send_ipc(
+        &mut client,
+        &IpcRequest::StartScan {
+            mode: "custom".into(),
+            path: Some(cancel_dir.to_string_lossy().to_string()),
+            user_roots: None,
+        },
+    )
+    .await;
+    assert!(start_cancel.ok);
+    let cancel_scan_id = start_cancel.payload["scan_id"].as_str().unwrap().to_string();
+
+    let cancel_ack = send_ipc(
+        &mut client,
+        &IpcRequest::CancelScan {
+            scan_id: cancel_scan_id.clone(),
+        },
+    )
+    .await;
+    assert!(cancel_ack.ok, "CancelScan failed: {:?}", cancel_ack.error);
+    assert_eq!(cancel_ack.payload["cancel_requested"], true);
+
+    let mut cancelled_summary = None;
+    for _ in 0..100 {
+        let prog = send_ipc(
+            &mut client,
+            &IpcRequest::GetScanProgress {
+                scan_id: cancel_scan_id.clone(),
+            },
+        )
+        .await;
+        assert!(prog.ok);
+        let status = prog.payload["status"].as_str().unwrap();
+        if status == "cancelled" || status == "completed" {
+            cancelled_summary = Some(prog.payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cancel_payload = cancelled_summary.expect("Cancelled scan should reach terminal state");
+    assert_eq!(cancel_payload["status"], "cancelled");
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn test_stage4_realtime_watcher_alerts_and_quarantine_offer_over_ipc() {
+    use isisec_service::ipc::quick_scan_roots_for_user_profile;
+
+    let base = temp_test_dir("stage4_realtime");
+    let user_profile = base.join("UserProfile");
+    let custom_temp = base.join("UserTemp");
+    let downloads = user_profile.join("Downloads");
+    let desktop = user_profile.join("Desktop");
+    let startup = user_profile
+        .join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup");
+
+    fs::create_dir_all(&downloads).unwrap();
+    fs::create_dir_all(&desktop).unwrap();
+    fs::create_dir_all(&custom_temp).unwrap();
+    fs::create_dir_all(&startup).unwrap();
+
+    let startup_target = startup.join("startup_script.txt");
+    fs::write(&startup_target, b"benign initial startup config").unwrap();
+
+    let roots = quick_scan_roots_for_user_profile(&user_profile, Some(&custom_temp));
+    let root_strings: Vec<String> = roots
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    let state = Arc::new(ServiceState::initialize(ServicePaths::in_base_dir(&base)).unwrap());
+    let (mut client, shutdown_tx, server_task) =
+        spawn_duplex_server(Arc::clone(&state), CallerIdentity::administrator(5250));
+
+    // 1. Валидация отклоняет системные и traversal пути в SyncWatchRoots
+    let bad_sys = send_ipc(
+        &mut client,
+        &IpcRequest::SyncWatchRoots {
+            user_roots: vec![r"C:\Windows".into()],
+        },
+    )
+    .await;
+    assert!(!bad_sys.ok);
+    assert_eq!(bad_sys.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    let bad_trav = send_ipc(
+        &mut client,
+        &IpcRequest::SyncWatchRoots {
+            user_roots: vec![r"C:\Users\..\Secret".into()],
+        },
+    )
+    .await;
+    assert!(!bad_trav.ok);
+    assert_eq!(bad_trav.error_detail.unwrap().code, "VALIDATION_ERROR");
+
+    // 2. Синхронизируем 4 пользовательские папки для real-time мониторинга
+    let sync_ok = send_ipc(
+        &mut client,
+        &IpcRequest::SyncWatchRoots {
+            user_roots: root_strings,
+        },
+    )
+    .await;
+    assert!(sync_ok.ok, "SyncWatchRoots failed: {:?}", sync_ok.error);
+    assert_eq!(sync_ok.payload["watched_roots"].as_array().unwrap().len(), 4);
+
+    // 3. Создаём чистый файл и новый EICAR в Downloads, затем изменяем файл в Startup на EICAR
+    let eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    let clean_path = downloads.join("readme_ok.txt");
+    let drop_eicar = downloads.join("drop_eicar.txt");
+    fs::write(&clean_path, b"Completely safe document").unwrap();
+    fs::write(&drop_eicar, eicar).unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    fs::write(&startup_target, eicar).unwrap();
+
+    // 4. Ждём появления обоих pending-оповещений через GetRealtimeAlerts
+    let mut alerts_payload = None;
+    for _ in 0..80 {
+        let resp = send_ipc(&mut client, &IpcRequest::GetRealtimeAlerts).await;
+        assert!(resp.ok, "GetRealtimeAlerts failed: {:?}", resp.error);
+        let arr = resp.payload["alerts"].as_array().unwrap();
+        let has_dl = arr
+            .iter()
+            .any(|a| a["path"].as_str().unwrap_or("").ends_with("drop_eicar.txt"));
+        let has_startup = arr
+            .iter()
+            .any(|a| a["path"].as_str().unwrap_or("").ends_with("startup_script.txt"));
+        if has_dl && has_startup {
+            alerts_payload = Some(resp.payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let payload = alerts_payload.expect("Expected realtime alerts for created and modified EICAR files");
+    assert_eq!(payload["enabled"], true);
+    let alerts = payload["alerts"].as_array().unwrap();
+    assert!(!alerts
+        .iter()
+        .any(|a| a["path"].as_str().unwrap_or("").ends_with("readme_ok.txt")));
+
+    // Файлы НЕ удаляются автоматически до выбора пользователя
+    assert!(drop_eicar.exists(), "drop_eicar must not be auto-deleted");
+    assert!(startup_target.exists(), "startup_target must not be auto-deleted");
+
+    let startup_alert_id = alerts
+        .iter()
+        .find(|a| a["path"].as_str().unwrap_or("").ends_with("startup_script.txt"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. Помещаем drop_eicar в карантин по предложению -> статус оповещения становится "quarantined"
+    let q_resp = send_ipc(
+        &mut client,
+        &IpcRequest::QuarantineFile {
+            path: drop_eicar.to_string_lossy().to_string(),
+            threat_name: Some("EICAR-Test-File".into()),
+            detection_layer: Some("SHA-256".into()),
+        },
+    )
+    .await;
+    assert!(q_resp.ok, "QuarantineFile failed: {:?}", q_resp.error);
+    assert!(!drop_eicar.exists());
+
+    // 6. Скрываем второе оповещение (без удаления файла) -> "dismissed"
+    let dismiss_resp = send_ipc(
+        &mut client,
+        &IpcRequest::DismissRealtimeAlert {
+            id: startup_alert_id,
+        },
+    )
+    .await;
+    assert!(dismiss_resp.ok, "DismissRealtimeAlert failed: {:?}", dismiss_resp.error);
+    assert!(startup_target.exists(), "Dismissing alert must keep user file untouched");
+
+    let after_alerts = send_ipc(&mut client, &IpcRequest::GetRealtimeAlerts).await;
+    let after_arr = after_alerts.payload["alerts"].as_array().unwrap();
+    let dl_entry = after_arr
+        .iter()
+        .find(|a| a["path"].as_str().unwrap_or("").ends_with("drop_eicar.txt"))
+        .unwrap();
+    assert_eq!(dl_entry["status"], "quarantined");
+    assert!(dl_entry["quarantine_id"].as_str().is_some());
+
+    let st_entry = after_arr
+        .iter()
+        .find(|a| a["path"].as_str().unwrap_or("").ends_with("startup_script.txt"))
+        .unwrap();
+    assert_eq!(st_entry["status"], "dismissed");
+
+    // 7. Отключение/включение щита синхронно обновляет наблюдатель
+    let off_resp = send_ipc(
+        &mut client,
+        &IpcRequest::SetShieldState {
+            shield: "realtime_fs_guard".into(),
+            enabled: false,
+            pin: None,
+        },
+    )
+    .await;
+    assert!(off_resp.ok);
+    let check_off = send_ipc(&mut client, &IpcRequest::GetRealtimeAlerts).await;
+    assert_eq!(check_off.payload["enabled"], false);
+
+    let on_resp = send_ipc(
+        &mut client,
+        &IpcRequest::SetShieldState {
+            shield: "realtime_fs_guard".into(),
+            enabled: true,
+            pin: None,
+        },
+    )
+    .await;
+    assert!(on_resp.ok);
+    let check_on = send_ipc(&mut client, &IpcRequest::GetRealtimeAlerts).await;
+    assert_eq!(check_on.payload["enabled"], true);
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    server_task.await.unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+

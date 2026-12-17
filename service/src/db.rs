@@ -493,6 +493,31 @@ impl SecurityDatabase {
         )
     }
 
+    pub fn list_quarantine_items(&self) -> Result<Vec<QuarantineRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, original_path, vault_file, sha256, threat_name, detection_layer, size_bytes, quarantined_at, status
+             FROM quarantine_items
+             WHERE status = 'isolated'
+             ORDER BY rowid DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(QuarantineRecord {
+                id: row.get(0)?,
+                original_path: row.get(1)?,
+                vault_file: row.get(2)?,
+                sha256: row.get(3)?,
+                threat_name: row.get(4)?,
+                detection_layer: row.get(5)?,
+                size_bytes: row.get(6)?,
+                quarantined_at: row.get(7)?,
+                status: row.get(8)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn add_exclusion(&self, id: &str, kind: &str, value: &str, created_at: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO exclusions (id, kind, value, created_at) VALUES (?1, ?2, ?3, ?4)
@@ -829,5 +854,116 @@ impl SecurityDatabase {
             });
         }
         Ok(out)
+    }
+
+    pub fn list_quarantine_events(&self, limit: usize) -> Result<Vec<SecurityEventRecord>> {
+        let clamped = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, category, severity, title, target, process_name, outcome, target_section, created_unix
+             FROM security_events
+             WHERE target_section = 'quarantine'
+             ORDER BY created_unix DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![clamped])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(SecurityEventRecord {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                category: row.get(2)?,
+                severity: row.get(3)?,
+                title: row.get(4)?,
+                target: row.get(5)?,
+                process_name: row.get(6)?,
+                outcome: row.get(7)?,
+                target_section: row.get(8)?,
+                created_unix: row.get(9)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_list_quarantine_items_and_events_filters_status() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("isisec_db_qtest_{}", unique));
+        let db = SecurityDatabase::open(&dir.join("isisec.db")).unwrap();
+
+        db.insert_quarantine(&QuarantineRecord {
+            id: "q-isolated-1".into(),
+            original_path: r"C:\Users\alice\Downloads\eicar.txt".into(),
+            vault_file: r"C:\ProgramData\isiSec\Quarantine\q-isolated-1.isq".into(),
+            sha256: "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".into(),
+            threat_name: "EICAR-Test-File".into(),
+            detection_layer: "SHA-256".into(),
+            size_bytes: 68,
+            quarantined_at: "unix:1796000100".into(),
+            status: "isolated".into(),
+        })
+        .unwrap();
+
+        db.insert_quarantine(&QuarantineRecord {
+            id: "q-restored-2".into(),
+            original_path: r"C:\Users\alice\Downloads\benign.exe".into(),
+            vault_file: r"C:\ProgramData\isiSec\Quarantine\q-restored-2.isq".into(),
+            sha256: "a".repeat(64),
+            threat_name: "Heuristic.Test".into(),
+            detection_layer: "Эвристика".into(),
+            size_bytes: 120,
+            quarantined_at: "unix:1796000200".into(),
+            status: "restored".into(),
+        })
+        .unwrap();
+
+        db.insert_security_event(&SecurityEventRecord {
+            id: "ev-q".into(),
+            timestamp: "unix:1796000100".into(),
+            category: "file-access".into(),
+            severity: "critical".into(),
+            title: "Изоляция объекта".into(),
+            target: r"C:\Users\alice\Downloads\eicar.txt".into(),
+            process_name: "isiSecService.exe".into(),
+            outcome: "Изолировано".into(),
+            target_section: "quarantine".into(),
+            created_unix: 1796000100,
+        })
+        .unwrap();
+
+        db.insert_security_event(&SecurityEventRecord {
+            id: "ev-fw".into(),
+            timestamp: "unix:1796000101".into(),
+            category: "service".into(),
+            severity: "info".into(),
+            title: "Правило МСЭ".into(),
+            target: "fw-1".into(),
+            process_name: "isiSecService.exe".into(),
+            outcome: "Изменено".into(),
+            target_section: "settings".into(),
+            created_unix: 1796000101,
+        })
+        .unwrap();
+
+        let isolated = db.list_quarantine_items().unwrap();
+        assert_eq!(isolated.len(), 1);
+        assert_eq!(isolated[0].id, "q-isolated-1");
+
+        let q_events = db.list_quarantine_events(20).unwrap();
+        assert_eq!(q_events.len(), 1);
+        assert_eq!(q_events[0].id, "ev-q");
+
+        db.update_quarantine_status("q-isolated-1", "deleted").unwrap();
+        assert!(db.list_quarantine_items().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

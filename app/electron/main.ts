@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   session,
   shell,
   Tray,
@@ -22,11 +23,19 @@ const SERVICE_IPC_MAX_BYTES = 1024 * 1024;
 const ALLOWED_SERVICE_METHODS = new Set([
   'GetStatus',
   'ScanPath',
+  'StartScan',
+  'GetScanProgress',
+  'CancelScan',
+  'QuarantineFile',
+  'ListQuarantine',
   'RestoreQuarantine',
   'DeleteQuarantine',
   'UpdateSettings',
   'SetShieldState',
   'GetShieldStates',
+  'GetRealtimeAlerts',
+  'SyncWatchRoots',
+  'DismissRealtimeAlert',
   'GetTamperStatus',
   'ConfigureTamperPin',
   'SetTamperEnabled',
@@ -87,9 +96,32 @@ function validateSafeLocalPath(raw: unknown, maxLen = 512): string {
 function validateQuarantineId(raw: unknown): string {
   const id = sanitizeString(raw, 64);
   if (!/^[A-Za-z0-9_-]{3,64}$/.test(id)) {
-    throw new Error('Некорректный идентификатор объекта карантина');
+    throw new Error('Некорректный идентификатор объекта');
   }
   return id;
+}
+
+function getLoggedInUserQuickScanRoots(): Array<{ label: string; path: string }> {
+  const appData = app.getPath('appData');
+  const rawRoots = [
+    { label: 'Загрузки (Downloads)', path: app.getPath('downloads') },
+    { label: 'Рабочий стол (Desktop)', path: app.getPath('desktop') },
+    { label: 'Временные файлы (Temp)', path: app.getPath('temp') },
+    {
+      label: 'Автозагрузка (Startup)',
+      path: path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup'),
+    },
+  ];
+  const valid: Array<{ label: string; path: string }> = [];
+  for (const item of rawRoots) {
+    if (!item.path) continue;
+    try {
+      valid.push({ label: item.label, path: validateSafeLocalPath(item.path, 512) });
+    } catch {
+      // Пропускаем некорректные или недоступные пути среды
+    }
+  }
+  return valid;
 }
 
 function assertTrustedIpcSender(event: IpcMainInvokeEvent): void {
@@ -439,8 +471,15 @@ function refreshTrayMenu(): void {
     {
       label: 'Быстрая проверка',
       click: () => {
+        const needsCreate = !mainWindow || mainWindow.isDestroyed();
         showMainWindow('scanner');
-        void sendServiceIpc('ScanPath', { path: 'quick' }).catch(() => undefined);
+        if (needsCreate && mainWindow) {
+          mainWindow.webContents.once('did-finish-load', () => {
+            mainWindow?.webContents.send('isisec:tray-action', { type: 'start-quick-scan' });
+          });
+        } else {
+          mainWindow?.webContents.send('isisec:tray-action', { type: 'start-quick-scan' });
+        }
       },
     },
     { type: 'separator' },
@@ -609,12 +648,28 @@ app.whenReady().then(() => {
 
       if (
         method === 'GetStatus' ||
+        method === 'ListQuarantine' ||
         method === 'GetShieldStates' ||
+        method === 'GetRealtimeAlerts' ||
         method === 'GetTamperStatus' ||
         method === 'GetExclusions' ||
         method === 'GetFirewallRules'
       ) {
         return sendServiceIpc(method, {});
+      }
+      if (method === 'SyncWatchRoots') {
+        const rawList = Array.isArray(p.user_roots ?? p.userRoots)
+          ? ((p.user_roots ?? p.userRoots) as unknown[])
+          : getLoggedInUserQuickScanRoots().map((r) => r.path);
+        if (rawList.length > 8) {
+          throw new Error('Превышено допустимое число папок мониторинга (макс. 8)');
+        }
+        const safeRoots = rawList.map((item) => validateSafeLocalPath(item, 512));
+        return sendServiceIpc('SyncWatchRoots', { user_roots: safeRoots });
+      }
+      if (method === 'DismissRealtimeAlert') {
+        const safeId = validateQuarantineId(p.id);
+        return sendServiceIpc('DismissRealtimeAlert', { id: safeId });
       }
       if (method === 'GetSystemEvents') {
         const rawLimit = Number(p.limit ?? 50);
@@ -626,6 +681,42 @@ app.whenReady().then(() => {
         const rawTarget = sanitizeString(p.path, 512);
         const safePath = rawTarget === 'quick' ? 'quick' : validateSafeLocalPath(rawTarget);
         return sendServiceIpc('ScanPath', { path: safePath });
+      }
+      if (method === 'StartScan') {
+        const mode = sanitizeString(p.mode, 16).toLowerCase();
+        if (mode !== 'quick' && mode !== 'full' && mode !== 'custom') {
+          throw new Error('Допустимые режимы сканирования: quick, full, custom');
+        }
+        if (mode === 'custom') {
+          const safePath = validateSafeLocalPath(p.path, 512);
+          return sendServiceIpc('StartScan', { mode: 'custom', path: safePath });
+        }
+        if (mode === 'quick') {
+          const roots = getLoggedInUserQuickScanRoots().map((r) => r.path);
+          return sendServiceIpc('StartScan', {
+            mode: 'quick',
+            ...(roots.length > 0 ? { user_roots: roots } : {}),
+          });
+        }
+        return sendServiceIpc('StartScan', { mode: 'full' });
+      }
+      if (method === 'GetScanProgress') {
+        const scanId = validateQuarantineId(p.scan_id ?? p.scanId);
+        return sendServiceIpc('GetScanProgress', { scan_id: scanId });
+      }
+      if (method === 'CancelScan') {
+        const scanId = validateQuarantineId(p.scan_id ?? p.scanId);
+        return sendServiceIpc('CancelScan', { scan_id: scanId });
+      }
+      if (method === 'QuarantineFile') {
+        const safePath = validateSafeLocalPath(p.path);
+        const threatName = sanitizeString(p.threat_name ?? p.threatName, 128);
+        const detectionLayer = sanitizeString(p.detection_layer ?? p.detectionLayer, 64);
+        return sendServiceIpc('QuarantineFile', {
+          path: safePath,
+          ...(threatName ? { threat_name: threatName } : {}),
+          ...(detectionLayer ? { detection_layer: detectionLayer } : {}),
+        });
       }
       if (method === 'RestoreQuarantine') {
         const safeId = validateQuarantineId(p.id);
@@ -726,6 +817,43 @@ app.whenReady().then(() => {
         dnd_mode: Boolean(p.dnd_mode),
         cloud_opt_in: Boolean(p.cloud_opt_in),
       });
+    },
+  );
+
+  ipcMain.handle('isisec:get-quick-scan-roots', (event) => {
+    assertTrustedIpcSender(event);
+    return getLoggedInUserQuickScanRoots();
+  });
+
+  ipcMain.handle(
+    'isisec:show-tray-notification',
+    (
+      event,
+      opts: { title?: string; body?: string; section?: string; urgent?: boolean },
+    ) => {
+      assertTrustedIpcSender(event);
+      const title = sanitizeString(opts?.title, 128) || 'исиSec — Защита';
+      const body = sanitizeString(opts?.body, 256);
+      const section = sanitizeString(opts?.section, 32) || 'realtime';
+      const urgent = Boolean(opts?.urgent);
+
+      if (trayState.gamingDndMode && !urgent) {
+        return { ok: true, suppressed: 'dnd' };
+      }
+
+      if (Notification.isSupported()) {
+        const notif = new Notification({
+          title,
+          body,
+          urgency: urgent ? 'critical' : 'normal',
+        });
+        notif.on('click', () => {
+          showMainWindow(section);
+        });
+        notif.show();
+        return { ok: true, shown: true };
+      }
+      return { ok: false, unsupported: true };
     },
   );
 
@@ -1238,6 +1366,69 @@ app.whenReady().then(() => {
   tray = new Tray(buildTrayIcon('protected'));
   tray.on('double-click', () => showMainWindow('overview'));
   refreshTrayMenu();
+
+  // Синхронизируем пользовательские папки (Downloads, Desktop, Temp, Startup) со службой и слушаем новые угрозы
+  const userWatchRoots = getLoggedInUserQuickScanRoots().map((r) => r.path);
+  if (userWatchRoots.length > 0) {
+    void sendServiceIpc('SyncWatchRoots', { user_roots: userWatchRoots }).catch(() => {
+      // Служба может стартовать асинхронно или быть недоступна
+    });
+  }
+
+  const notifiedAlertIds = new Set<string>();
+  const realtimePollTimer = setInterval(() => {
+    void sendServiceIpc('GetRealtimeAlerts', {})
+      .then((res) => {
+        const resp = res as {
+          ok?: boolean;
+          payload?: {
+            alerts?: Array<{
+              id?: string;
+              file_name?: string;
+              path?: string;
+              threat_name?: string;
+              status?: string;
+            }>;
+          };
+        };
+        if (!resp?.ok || !Array.isArray(resp.payload?.alerts)) return;
+        for (const alert of resp.payload.alerts) {
+          if (!alert?.id || alert.status !== 'pending' || notifiedAlertIds.has(alert.id)) {
+            continue;
+          }
+          notifiedAlertIds.add(alert.id);
+          if (notifiedAlertIds.size > 500) {
+            const first = notifiedAlertIds.values().next().value;
+            if (first) notifiedAlertIds.delete(first);
+          }
+
+          if (Notification.isSupported()) {
+            const notif = new Notification({
+              title: `Обнаружена угроза: ${alert.threat_name || 'Подозрительный файл'}`,
+              body: `Файл «${alert.file_name || alert.path || ''}» оставлен на диске. Нажмите, чтобы поместить в карантин.`,
+              urgency: 'critical',
+            });
+            notif.on('click', () => showMainWindow('realtime'));
+            notif.show();
+          }
+
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('isisec:tray-action', {
+              type: 'realtime-alert',
+              alert,
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Служба недоступна — пропускаем цикл опроса без ложных тревог
+      });
+  }, 3000);
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    clearInterval(realtimePollTimer);
+  });
 });
 
 app.on('before-quit', () => {

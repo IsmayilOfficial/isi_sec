@@ -4,16 +4,18 @@ use crate::db::{
     FirewallRuleRecord, QuarantineRecord, ScanHistoryRecord, ScheduledScanRecord,
     SecurityDatabase, SecurityEventRecord,
 };
+use crate::fs_watcher::RealtimeFsWatcher;
 use crate::quarantine::{self, QuarantineVault};
 use crate::tamper::{self, TamperDecision};
 use crate::telemetry;
 use isisec_engine::heuristics::SensitivityLevel;
-use isisec_engine::{ScanConfig, ScannerEngine, ThreatVerdict};
+use isisec_engine::{FileScanResult, ScanConfig, ScannerEngine, ThreatVerdict};
 use isisec_updater::{
     load_active_bundle, perform_signed_update, rollback_to_previous, TrustedKeySet,
     UpdateClientConfig, UpdateOutcome,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -131,6 +133,27 @@ pub enum IpcRequest {
     ScanPath {
         path: String,
     },
+    StartScan {
+        mode: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        user_roots: Option<Vec<String>>,
+    },
+    GetScanProgress {
+        scan_id: String,
+    },
+    CancelScan {
+        scan_id: String,
+    },
+    QuarantineFile {
+        path: String,
+        #[serde(default)]
+        threat_name: Option<String>,
+        #[serde(default)]
+        detection_layer: Option<String>,
+    },
+    ListQuarantine,
     RestoreQuarantine {
         id: String,
         #[serde(default)]
@@ -226,6 +249,13 @@ pub enum IpcRequest {
         pin: Option<String>,
     },
     GetShieldStates,
+    GetRealtimeAlerts,
+    SyncWatchRoots {
+        user_roots: Vec<String>,
+    },
+    DismissRealtimeAlert {
+        id: String,
+    },
     GetSystemEvents {
         #[serde(default)]
         limit: Option<usize>,
@@ -237,6 +267,11 @@ impl IpcRequest {
         match self {
             Self::GetStatus => "GetStatus",
             Self::ScanPath { .. } => "ScanPath",
+            Self::StartScan { .. } => "StartScan",
+            Self::GetScanProgress { .. } => "GetScanProgress",
+            Self::CancelScan { .. } => "CancelScan",
+            Self::QuarantineFile { .. } => "QuarantineFile",
+            Self::ListQuarantine => "ListQuarantine",
             Self::RestoreQuarantine { .. } => "RestoreQuarantine",
             Self::DeleteQuarantine { .. } => "DeleteQuarantine",
             Self::UpdateSettings { .. } => "UpdateSettings",
@@ -265,6 +300,9 @@ impl IpcRequest {
             Self::VerifyTamperPin { .. } => "VerifyTamperPin",
             Self::SetShieldState { .. } => "SetShieldState",
             Self::GetShieldStates => "GetShieldStates",
+            Self::GetRealtimeAlerts => "GetRealtimeAlerts",
+            Self::SyncWatchRoots { .. } => "SyncWatchRoots",
+            Self::DismissRealtimeAlert { .. } => "DismissRealtimeAlert",
             Self::GetSystemEvents { .. } => "GetSystemEvents",
         }
     }
@@ -277,6 +315,7 @@ impl IpcRequest {
         !matches!(
             self,
             Self::GetStatus
+                | Self::ListQuarantine
                 | Self::GetAutostart
                 | Self::GetSchedule
                 | Self::GetResourceMetrics
@@ -286,9 +325,15 @@ impl IpcRequest {
                 | Self::GetFirewallRules
                 | Self::GetTamperStatus
                 | Self::GetShieldStates
+                | Self::GetRealtimeAlerts
+                | Self::SyncWatchRoots { .. }
+                | Self::DismissRealtimeAlert { .. }
                 | Self::GetSystemEvents { .. }
                 | Self::PlaySoundAlert { .. }
                 | Self::ScanPath { .. }
+                | Self::StartScan { .. }
+                | Self::GetScanProgress { .. }
+                | Self::CancelScan { .. }
                 | Self::CloudCheckHash { .. }
         )
     }
@@ -347,6 +392,7 @@ pub struct ServicePaths {
     pub master_key_path: PathBuf,
     pub log_dir: PathBuf,
     pub quick_scan_roots: Vec<PathBuf>,
+    pub full_scan_roots: Vec<PathBuf>,
 }
 
 impl ServicePaths {
@@ -357,7 +403,9 @@ impl ServicePaths {
             vault_dir: PathBuf::from(r"C:\ProgramData\isiSec\Quarantine"),
             master_key_path: PathBuf::from(r"C:\ProgramData\isiSec\Quarantine\master.key.dpapi"),
             log_dir: PathBuf::from(r"C:\ProgramData\isiSec\logs"),
-            quick_scan_roots: vec![std::env::temp_dir()],
+            // Empty sentinel triggers dynamic logged-in user folder resolution (Downloads, Desktop, Temp, Startup)
+            quick_scan_roots: Vec::new(),
+            full_scan_roots: Vec::new(),
         }
     }
 
@@ -376,22 +424,69 @@ impl ServicePaths {
             master_key_path: vault_dir.join("master.key.dpapi"),
             vault_dir,
             log_dir: base.join("logs"),
-            quick_scan_roots: vec![quick_dir],
+            quick_scan_roots: vec![quick_dir.clone()],
+            full_scan_roots: vec![quick_dir],
         }
     }
+
+    pub fn with_quick_scan_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.quick_scan_roots = roots;
+        self
+    }
+
+    pub fn with_full_scan_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.full_scan_roots = roots;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryScanSummary {
+    pub directory: String,
+    pub files_checked: u64,
+    pub threats_found: u64,
+}
+
+pub struct ScanJobSnapshot {
+    pub status: String,
+    pub finished_at: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub discovery_complete: bool,
+    pub total_files: u64,
+    pub files_scanned: u64,
+    pub threats_found: u64,
+    pub current_file: String,
+    pub threat_findings: Vec<FileScanResult>,
+    pub clean_findings: Vec<FileScanResult>,
+    pub results_omitted: u64,
+    pub directory_map: HashMap<String, (u64, u64)>,
+    pub error: Option<String>,
+}
+
+pub struct ScanJobState {
+    pub scan_id: String,
+    pub mode: String,
+    pub target_label: String,
+    pub target_roots: Vec<String>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub started_instant: Instant,
+    pub started_at: String,
+    pub inner: Mutex<ScanJobSnapshot>,
 }
 
 pub struct ServiceState {
     pub paths: ServicePaths,
-    pub engine: ScannerEngine,
-    pub config: Mutex<ScanConfig>,
+    pub engine: Arc<ScannerEngine>,
+    pub config: Arc<Mutex<ScanConfig>>,
     pub sampler: Mutex<telemetry::ResourceSampler>,
-    pub db: Mutex<SecurityDatabase>,
+    pub db: Arc<Mutex<SecurityDatabase>>,
     pub vault: QuarantineVault,
+    pub realtime_watcher: Option<RealtimeFsWatcher>,
     pub update_config: Option<UpdateClientConfig>,
     pub started_at: Instant,
     pub request_timeout: Duration,
     pub clock_offset_secs: AtomicI64,
+    pub scan_jobs: Mutex<HashMap<String, Arc<ScanJobState>>>,
 }
 
 impl ServiceState {
@@ -416,15 +511,20 @@ impl ServiceState {
         if let Ok(exclusions) = db.list_exclusions() {
             config.exclusions = exclusions.into_iter().map(|e| e.value).collect();
         }
+        let initial_realtime_enabled = db
+            .get_setting("shield_realtime_fs_guard")
+            .ok()
+            .flatten()
+            .map_or(true, |v| v == "true");
 
-        let engine = match load_active_bundle(&paths.db_dir) {
+        let engine = Arc::new(match load_active_bundle(&paths.db_dir) {
             Ok(Some((sha256_db, yara, meta))) => {
                 let _ = db.set_setting("signature_version", &meta.version);
                 let _ = db.set_setting("signature_sequence", &meta.sequence.to_string());
                 ScannerEngine::with_snapshot(sha256_db, yara, meta.sequence)
             }
             _ => ScannerEngine::new(),
-        };
+        });
 
         let update_config = std::env::var("ISISEC_UPDATE_MANIFEST_URL")
             .ok()
@@ -435,18 +535,46 @@ impl ServiceState {
             });
 
         let sampler = telemetry::ResourceSampler::new();
+        let config_arc = Arc::new(Mutex::new(config));
+        let db_arc = Arc::new(Mutex::new(db));
+
+        let mut ignored_prefixes = vec![
+            paths.vault_dir.clone(),
+            paths.db_dir.clone(),
+            paths.log_dir.clone(),
+        ];
+        if let Some(data_parent) = paths.db_path.parent() {
+            ignored_prefixes.push(data_parent.to_path_buf());
+        }
+        let initial_watch_roots = resolve_quick_scan_roots(&paths, None);
+        let realtime_watcher = match RealtimeFsWatcher::start(
+            Arc::clone(&engine),
+            Arc::clone(&config_arc),
+            Some(Arc::clone(&db_arc)),
+            ignored_prefixes,
+            initial_watch_roots,
+            initial_realtime_enabled,
+        ) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                tracing::warn!(error = %err, "Файловый экран в реальном времени не запущен");
+                None
+            }
+        };
 
         Ok(Self {
             paths,
             engine,
-            config: Mutex::new(config),
+            config: config_arc,
             sampler: Mutex::new(sampler),
-            db: Mutex::new(db),
+            db: db_arc,
             vault,
+            realtime_watcher,
             update_config,
             started_at: Instant::now(),
             request_timeout: REQUEST_EXEC_TIMEOUT,
             clock_offset_secs: AtomicI64::new(0),
+            scan_jobs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -470,6 +598,157 @@ impl ServiceState {
 
     pub fn advance_clock_for_test(&self, delta_secs: i64) {
         self.clock_offset_secs.fetch_add(delta_secs, Ordering::Relaxed);
+    }
+}
+
+fn dedup_paths(paths: &mut Vec<PathBuf>) {
+    let mut seen = HashSet::new();
+    paths.retain(|p| {
+        let norm = p.to_string_lossy().to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        seen.insert(norm)
+    });
+}
+
+/// Строит стандартный набор папок Быстрой проверки (Downloads, Desktop, Temp, Startup) для профиля пользователя.
+pub fn quick_scan_roots_for_user_profile(
+    user_profile: &Path,
+    user_temp: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = vec![
+        user_profile.join("Downloads"),
+        user_profile.join("Desktop"),
+        user_temp
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_profile.join("AppData").join("Local").join("Temp")),
+        user_profile
+            .join("AppData")
+            .join("Roaming")
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup"),
+    ];
+    dedup_paths(&mut roots);
+    roots
+}
+
+fn is_non_interactive_profile_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "public"
+            | "default"
+            | "default user"
+            | "all users"
+            | "systemprofile"
+            | "localservice"
+            | "networkservice"
+    )
+}
+
+pub fn resolve_quick_scan_roots(
+    paths: &ServicePaths,
+    validated_user_roots: Option<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    if let Some(mut supplied) = validated_user_roots {
+        dedup_paths(&mut supplied);
+        if !supplied.is_empty() {
+            return supplied;
+        }
+    }
+
+    if !paths.quick_scan_roots.is_empty() {
+        let mut configured = paths.quick_scan_roots.clone();
+        dedup_paths(&mut configured);
+        return configured;
+    }
+
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            let profile_str = profile.to_string_lossy().to_ascii_lowercase();
+            let is_system_profile = profile_str.contains("systemprofile")
+                || profile_str.contains("networkservice")
+                || profile_str.contains("localservice");
+            if !is_system_profile {
+                let temp_env = std::env::var_os("TEMP")
+                    .or_else(|| std::env::var_os("TMP"))
+                    .map(PathBuf::from);
+                roots.extend(quick_scan_roots_for_user_profile(&profile, temp_env.as_deref()));
+            }
+        }
+
+        if roots.is_empty() {
+            let users_root = Path::new(r"C:\Users");
+            if let Ok(entries) = std::fs::read_dir(users_root) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path();
+                    if !candidate.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if is_non_interactive_profile_name(name) {
+                        continue;
+                    }
+                    roots.extend(quick_scan_roots_for_user_profile(&candidate, None));
+                }
+            }
+        }
+
+        if roots.is_empty() {
+            roots.push(std::env::temp_dir());
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(ref home_dir) = home {
+            roots.extend(quick_scan_roots_for_user_profile(
+                home_dir,
+                Some(&std::env::temp_dir()),
+            ));
+        } else {
+            roots.push(std::env::temp_dir());
+        }
+    }
+
+    dedup_paths(&mut roots);
+    roots
+}
+
+fn resolve_full_scan_roots(paths: &ServicePaths) -> Vec<PathBuf> {
+    if !paths.full_scan_roots.is_empty() {
+        let mut configured = paths.full_scan_roots.clone();
+        dedup_paths(&mut configured);
+        return configured;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut drives = Vec::new();
+        for letter in 'C'..='Z' {
+            let drive = PathBuf::from(format!("{}:\\", letter));
+            if drive.exists() {
+                drives.push(drive);
+            }
+        }
+        if !drives.is_empty() {
+            return drives;
+        }
+        vec![PathBuf::from(r"C:\")]
+    }
+
+    #[cfg(not(windows))]
+    {
+        resolve_quick_scan_roots(paths, None)
     }
 }
 
@@ -608,6 +887,30 @@ fn validate_local_path_str(raw: &str, max_len: usize, allow_quick: bool) -> Resu
         if RESERVED_DOS_NAMES.contains(&stem.as_str()) {
             return Err("Запрещённое системное имя устройства".into());
         }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_quarantine_label(
+    raw: Option<&str>,
+    max_chars: usize,
+    fallback: &str,
+) -> Result<String, String> {
+    let Some(s) = raw else {
+        return Ok(fallback.to_string());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback.to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Поле метаданных карантина содержит управляющие символы".into());
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!(
+            "Превышена максимальная длина поля ({} символов)",
+            max_chars
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -796,7 +1099,7 @@ pub async fn dispatch_request(
 
 fn execute_request_sync(
     req: IpcRequest,
-    state: &ServiceState,
+    state: &Arc<ServiceState>,
     caller: &CallerIdentity,
     cancel_flag: Arc<AtomicBool>,
 ) -> IpcResponse {
@@ -842,6 +1145,31 @@ fn execute_request_sync(
             };
 
             let engine_snap = state.engine.snapshot();
+            let rt_enabled = state
+                .realtime_watcher
+                .as_ref()
+                .map(|w| w.is_enabled())
+                .unwrap_or_else(|| {
+                    settings_map
+                        .get("shield_realtime_fs_guard")
+                        .map_or(true, |v| v == "true")
+                });
+            let watched_roots_count = state
+                .realtime_watcher
+                .as_ref()
+                .map(|w| w.watched_roots().len())
+                .unwrap_or(0);
+            let pending_realtime_alerts = state
+                .realtime_watcher
+                .as_ref()
+                .map(|w| {
+                    w.list_alerts()
+                        .iter()
+                        .filter(|a| a.status == "pending")
+                        .count()
+                })
+                .unwrap_or(0);
+
             IpcResponse::ok(serde_json::json!({
                 "service": "isiSecService",
                 "caller": actor,
@@ -863,6 +1191,9 @@ fn execute_request_sync(
                 "auto_update_enabled": settings_map.get("auto_update_enabled").map_or(true, |v| v == "true"),
                 "tamper_enabled": tamper_status.as_ref().map_or(false, |t| t.enabled),
                 "tamper_configured": tamper_status.as_ref().map_or(false, |t| t.configured),
+                "realtime_fs_guard": rt_enabled,
+                "watched_roots_count": watched_roots_count,
+                "pending_realtime_alerts": pending_realtime_alerts,
             }))
         }
 
@@ -878,18 +1209,13 @@ fn execute_request_sync(
 
             let started = now_utc_unix_string();
             let results = if safe_path == "quick" {
-                let mut combined = Vec::new();
-                for root in &state.paths.quick_scan_roots {
-                    if root.exists() && !cancel_flag.load(Ordering::Relaxed) {
-                        let mut part = state.engine.scan_directory_throttled(
-                            root,
-                            &cfg,
-                            Arc::clone(&cancel_flag),
-                        );
-                        combined.append(&mut part);
-                    }
-                }
-                combined
+                let quick_roots = resolve_quick_scan_roots(&state.paths, None);
+                state.engine.scan_paths_with_progress(
+                    &quick_roots,
+                    &cfg,
+                    Arc::clone(&cancel_flag),
+                    |_| {},
+                )
             } else {
                 let target = Path::new(&safe_path);
                 let Ok(meta) = std::fs::symlink_metadata(target) else {
@@ -962,6 +1288,569 @@ fn execute_request_sync(
                 "files_scanned": files_scanned,
                 "threats_found": threats_found,
                 "results": results,
+            }))
+        }
+
+        IpcRequest::StartScan {
+            mode,
+            path,
+            user_roots,
+        } => {
+            let mode_clean = mode.trim().to_ascii_lowercase();
+            if !matches!(mode_clean.as_str(), "quick" | "full" | "custom") {
+                return IpcResponse::err(
+                    "VALIDATION_ERROR",
+                    "Допустимые режимы сканирования: quick, full, custom",
+                    false,
+                );
+            }
+
+            let (roots_to_scan, target_label) = match mode_clean.as_str() {
+                "custom" => {
+                    let raw = path.unwrap_or_default();
+                    let safe_path = match validate_local_path_str(&raw, 512, false) {
+                        Ok(p) => p,
+                        Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+                    };
+                    let target = Path::new(&safe_path);
+                    let Ok(meta) = std::fs::symlink_metadata(target) else {
+                        return IpcResponse::err(
+                            "NOT_FOUND",
+                            "Указанный путь для сканирования не найден",
+                            false,
+                        );
+                    };
+                    if meta.file_type().is_symlink() {
+                        return IpcResponse::err(
+                            "VALIDATION_ERROR",
+                            "Сканирование символических ссылок напрямую запрещено",
+                            false,
+                        );
+                    }
+                    (vec![target.to_path_buf()], safe_path)
+                }
+                "quick" => {
+                    let validated_user_roots = if let Some(raw_roots) = user_roots {
+                        if raw_roots.len() > 8 {
+                            return IpcResponse::err(
+                                "VALIDATION_ERROR",
+                                "Превышено допустимое число корневых каталогов (макс. 8)",
+                                false,
+                            );
+                        }
+                        let mut valid_paths = Vec::with_capacity(raw_roots.len());
+                        for raw in raw_roots {
+                            let clean = match validate_local_path_str(&raw, 512, false) {
+                                Ok(p) => p,
+                                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+                            };
+                            let pb = PathBuf::from(&clean);
+                            if let Ok(meta) = std::fs::symlink_metadata(&pb) {
+                                if meta.file_type().is_symlink() {
+                                    return IpcResponse::err(
+                                        "VALIDATION_ERROR",
+                                        "Символические ссылки в списке папок запрещены",
+                                        false,
+                                    );
+                                }
+                            }
+                            valid_paths.push(pb);
+                        }
+                        Some(valid_paths)
+                    } else {
+                        None
+                    };
+                    let resolved = resolve_quick_scan_roots(&state.paths, validated_user_roots);
+                    (resolved, "quick".to_string())
+                }
+                _ => {
+                    let resolved = resolve_full_scan_roots(&state.paths);
+                    (resolved, "full".to_string())
+                }
+            };
+
+            let cfg = match state.config.lock() {
+                Ok(c) => c.clone(),
+                Err(_) => return IpcResponse::err("INTERNAL_ERROR", "Ошибка конфигурации", false),
+            };
+
+            let scan_id = Uuid::new_v4().to_string();
+            let started_at = now_utc_unix_string();
+            let target_roots_strings: Vec<String> = roots_to_scan
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+
+            let job = Arc::new(ScanJobState {
+                scan_id: scan_id.clone(),
+                mode: mode_clean.clone(),
+                target_label: target_label.clone(),
+                target_roots: target_roots_strings.clone(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                started_instant: Instant::now(),
+                started_at: started_at.clone(),
+                inner: Mutex::new(ScanJobSnapshot {
+                    status: "running".into(),
+                    finished_at: None,
+                    duration_secs: None,
+                    discovery_complete: false,
+                    total_files: 0,
+                    files_scanned: 0,
+                    threats_found: 0,
+                    current_file: String::new(),
+                    threat_findings: Vec::new(),
+                    clean_findings: Vec::new(),
+                    results_omitted: 0,
+                    directory_map: HashMap::new(),
+                    error: None,
+                }),
+            });
+
+            {
+                let Ok(mut jobs) = state.scan_jobs.lock() else {
+                    return IpcResponse::err("INTERNAL_ERROR", "Ошибка реестра задач", true);
+                };
+                if jobs.len() >= 32 {
+                    let completed_ids: Vec<String> = jobs
+                        .iter()
+                        .filter_map(|(id, j)| {
+                            let is_done = j
+                                .inner
+                                .lock()
+                                .map(|s| s.status != "running")
+                                .unwrap_or(false);
+                            if is_done {
+                                Some(id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .take(16)
+                        .collect();
+                    for old_id in completed_ids {
+                        jobs.remove(&old_id);
+                    }
+                }
+                jobs.insert(scan_id.clone(), Arc::clone(&job));
+            }
+
+            if let Ok(db) = state.db.lock() {
+                record_audit_event(
+                    &db,
+                    &ts,
+                    now_unix,
+                    "service",
+                    "info",
+                    &format!("Запущено сканирование ({})", mode_clean),
+                    &target_roots_strings.join("; "),
+                    &actor,
+                    "Разрешено",
+                    "scanner",
+                );
+            }
+
+            let worker_state = Arc::clone(state);
+            let worker_job = Arc::clone(&job);
+            let worker_actor = actor.clone();
+            let thread_name = format!("scan-{}", &scan_id[..8]);
+            if let Err(err) = std::thread::Builder::new().name(thread_name).spawn(move || {
+                let job_for_cb = Arc::clone(&worker_job);
+                let _results = worker_state.engine.scan_paths_with_progress(
+                    &roots_to_scan,
+                    &cfg,
+                    Arc::clone(&worker_job.cancel_flag),
+                    |update| {
+                        if let Ok(mut snap) = job_for_cb.inner.lock() {
+                            snap.discovery_complete = update.discovery_complete;
+                            snap.total_files = update.total_files_discovered;
+                            snap.files_scanned = update.files_scanned;
+                            snap.threats_found = update.threats_found;
+                            if !update.current_file.is_empty() {
+                                snap.current_file = update.current_file;
+                            }
+                            if let Some(res) = update.latest_result {
+                                let dir_key = res
+                                    .path
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                if !dir_key.is_empty() {
+                                    let entry = snap.directory_map.entry(dir_key).or_insert((0, 0));
+                                    entry.0 = entry.0.saturating_add(1);
+                                    if !matches!(res.verdict, ThreatVerdict::Clean) {
+                                        entry.1 = entry.1.saturating_add(1);
+                                    }
+                                }
+                                if !matches!(res.verdict, ThreatVerdict::Clean) {
+                                    if snap.threat_findings.len() < 500 {
+                                        snap.threat_findings.push(res);
+                                    } else {
+                                        snap.results_omitted = snap.results_omitted.saturating_add(1);
+                                    }
+                                } else if snap.clean_findings.len() < 40 {
+                                    snap.clean_findings.push(res);
+                                } else {
+                                    snap.results_omitted = snap.results_omitted.saturating_add(1);
+                                }
+                            }
+                        }
+                    },
+                );
+
+                let was_cancelled = worker_job.cancel_flag.load(Ordering::SeqCst);
+                let finished_at = now_utc_unix_string();
+                let elapsed_secs = worker_job.started_instant.elapsed().as_secs();
+                let final_status = if was_cancelled { "cancelled" } else { "completed" };
+
+                let (final_files, final_threats) = {
+                    let Ok(mut snap) = worker_job.inner.lock() else {
+                        return;
+                    };
+                    snap.status = final_status.to_string();
+                    snap.finished_at = Some(finished_at.clone());
+                    snap.duration_secs = Some(elapsed_secs);
+                    (snap.files_scanned as i64, snap.threats_found as i64)
+                };
+
+                if let Ok(db) = worker_state.db.lock() {
+                    let _ = db.insert_scan_history(&ScanHistoryRecord {
+                        id: worker_job.scan_id.clone(),
+                        scan_type: worker_job.mode.clone(),
+                        started_at: worker_job.started_at.clone(),
+                        finished_at: finished_at.clone(),
+                        files_scanned: final_files,
+                        threats_found: final_threats,
+                        status: final_status.to_string(),
+                    });
+                    record_audit_event(
+                        &db,
+                        &finished_at,
+                        worker_state.now_unix_secs(),
+                        "service",
+                        if final_threats > 0 { "warning" } else { "info" },
+                        &format!(
+                            "Сканирование ({}) {}: проверено {}, угроз {}",
+                            worker_job.mode,
+                            if was_cancelled { "отменено" } else { "завершено" },
+                            final_files,
+                            final_threats
+                        ),
+                        &worker_job.target_label,
+                        &worker_actor,
+                        if final_threats > 0 {
+                            "Обнаружено"
+                        } else if was_cancelled {
+                            "Отменено"
+                        } else {
+                            "Завершено"
+                        },
+                        "scanner",
+                    );
+                }
+            }) {
+                if let Ok(mut snap) = job.inner.lock() {
+                    snap.status = "failed".into();
+                    snap.error = Some(format!("Не удалось запустить поток сканирования: {}", err));
+                }
+                return IpcResponse::err(
+                    "INTERNAL_ERROR",
+                    format!("Не удалось запустить фоновое сканирование: {}", err),
+                    true,
+                );
+            }
+
+            IpcResponse::ok(serde_json::json!({
+                "scan_id": scan_id,
+                "mode": mode_clean,
+                "target": target_label,
+                "target_roots": target_roots_strings,
+                "status": "running",
+                "started_at": started_at,
+            }))
+        }
+
+        IpcRequest::GetScanProgress { scan_id } => {
+            if !is_valid_id(&scan_id) {
+                return IpcResponse::err(
+                    "VALIDATION_ERROR",
+                    "Некорректный идентификатор задачи сканирования",
+                    false,
+                );
+            }
+            let job = {
+                let Ok(jobs) = state.scan_jobs.lock() else {
+                    return IpcResponse::err("INTERNAL_ERROR", "Ошибка реестра задач", true);
+                };
+                match jobs.get(&scan_id) {
+                    Some(j) => Arc::clone(j),
+                    None => {
+                        return IpcResponse::err(
+                            "NOT_FOUND",
+                            "Задача сканирования не найдена",
+                            false,
+                        )
+                    }
+                }
+            };
+
+            let cancel_requested = job.cancel_flag.load(Ordering::Relaxed);
+            let Ok(snap) = job.inner.lock() else {
+                return IpcResponse::err("INTERNAL_ERROR", "Ошибка чтения прогресса сканирования", true);
+            };
+            let effective_status = if snap.status == "running" && cancel_requested {
+                "cancelling".to_string()
+            } else {
+                snap.status.clone()
+            };
+            let elapsed_seconds = snap
+                .duration_secs
+                .unwrap_or_else(|| job.started_instant.elapsed().as_secs());
+            let progress_percent = if !snap.discovery_complete {
+                0u64
+            } else if snap.total_files == 0 {
+                if effective_status == "completed" {
+                    100
+                } else {
+                    0
+                }
+            } else {
+                ((snap.files_scanned.saturating_mul(100)) / snap.total_files).min(100)
+            };
+
+            let mut results = Vec::with_capacity(
+                snap.threat_findings.len().saturating_add(snap.clean_findings.len()),
+            );
+            results.extend(snap.threat_findings.iter().cloned());
+            results.extend(snap.clean_findings.iter().cloned());
+
+            let mut directory_findings: Vec<DirectoryScanSummary> = snap
+                .directory_map
+                .iter()
+                .map(|(dir, (checked, threats))| DirectoryScanSummary {
+                    directory: dir.clone(),
+                    files_checked: *checked,
+                    threats_found: *threats,
+                })
+                .collect();
+            directory_findings.sort_by(|a, b| {
+                b.threats_found
+                    .cmp(&a.threats_found)
+                    .then_with(|| b.files_checked.cmp(&a.files_checked))
+            });
+            directory_findings.truncate(200);
+
+            IpcResponse::ok(serde_json::json!({
+                "scan_id": job.scan_id,
+                "mode": job.mode,
+                "target": job.target_label,
+                "target_roots": job.target_roots,
+                "status": effective_status,
+                "discovery_complete": snap.discovery_complete,
+                "total_files": snap.total_files,
+                "files_scanned": snap.files_scanned,
+                "threats_found": snap.threats_found,
+                "progress_percent": progress_percent,
+                "elapsed_seconds": elapsed_seconds,
+                "current_file": snap.current_file,
+                "started_at": job.started_at,
+                "finished_at": snap.finished_at,
+                "results": results,
+                "results_omitted": snap.results_omitted,
+                "directory_findings": directory_findings,
+                "error": snap.error,
+            }))
+        }
+
+        IpcRequest::CancelScan { scan_id } => {
+            if !is_valid_id(&scan_id) {
+                return IpcResponse::err(
+                    "VALIDATION_ERROR",
+                    "Некорректный идентификатор задачи сканирования",
+                    false,
+                );
+            }
+            let job = {
+                let Ok(jobs) = state.scan_jobs.lock() else {
+                    return IpcResponse::err("INTERNAL_ERROR", "Ошибка реестра задач", true);
+                };
+                match jobs.get(&scan_id) {
+                    Some(j) => Arc::clone(j),
+                    None => {
+                        return IpcResponse::err(
+                            "NOT_FOUND",
+                            "Задача сканирования не найдена",
+                            false,
+                        )
+                    }
+                }
+            };
+
+            job.cancel_flag.store(true, Ordering::SeqCst);
+            let (status_now, total_files, files_scanned, threats_found) = {
+                let Ok(snap) = job.inner.lock() else {
+                    return IpcResponse::err("INTERNAL_ERROR", "Ошибка чтения состояния задачи", true);
+                };
+                let effective = if snap.status == "running" {
+                    "cancelling".to_string()
+                } else {
+                    snap.status.clone()
+                };
+                (
+                    effective,
+                    snap.total_files,
+                    snap.files_scanned,
+                    snap.threats_found,
+                )
+            };
+
+            if let Ok(db) = state.db.lock() {
+                record_audit_event(
+                    &db,
+                    &ts,
+                    now_unix,
+                    "service",
+                    "info",
+                    "Запрошена отмена сканирования пользователем",
+                    &job.scan_id,
+                    &actor,
+                    "Отменено",
+                    "scanner",
+                );
+            }
+
+            IpcResponse::ok(serde_json::json!({
+                "scan_id": job.scan_id,
+                "cancel_requested": true,
+                "status": status_now,
+                "total_files": total_files,
+                "files_scanned": files_scanned,
+                "threats_found": threats_found,
+            }))
+        }
+
+        IpcRequest::QuarantineFile {
+            path,
+            threat_name,
+            detection_layer,
+        } => {
+            let safe_path_str = match validate_local_path_str(&path, 512, false) {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+            };
+            let clean_threat = match sanitize_quarantine_label(
+                threat_name.as_deref(),
+                128,
+                "Обнаруженная угроза",
+            ) {
+                Ok(v) => v,
+                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+            };
+            let clean_layer = match sanitize_quarantine_label(
+                detection_layer.as_deref(),
+                64,
+                "Эвристика",
+            ) {
+                Ok(v) => v,
+                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+            };
+
+            let checked_path = match quarantine::validate_safe_restore_path(Path::new(&safe_path_str)) {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+            };
+
+            if let Err(err) = std::fs::symlink_metadata(&checked_path) {
+                return if err.kind() == io::ErrorKind::NotFound {
+                    IpcResponse::err(
+                        "NOT_FOUND",
+                        "Файл для помещения в карантин не найден",
+                        false,
+                    )
+                } else {
+                    IpcResponse::err(
+                        "IO_ERROR",
+                        format!("Ошибка чтения метаданных файла: {}", err),
+                        false,
+                    )
+                };
+            }
+
+            let safe_source = match quarantine::validate_safe_quarantine_source(
+                &checked_path,
+                &state.paths.vault_dir,
+                &state.paths.db_path,
+            ) {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+            };
+
+            let entry = match state.vault.isolate_file(&safe_source) {
+                Ok(e) => e,
+                Err(err) => return IpcResponse::err("QUARANTINE_FAILED", err, false),
+            };
+
+            let record = QuarantineRecord {
+                id: entry.id.clone(),
+                original_path: entry.metadata.original_path.clone(),
+                vault_file: entry.vault_file.to_string_lossy().to_string(),
+                sha256: entry.metadata.sha256.clone(),
+                threat_name: clean_threat.clone(),
+                detection_layer: clean_layer.clone(),
+                size_bytes: entry.metadata.size_bytes.min(i64::MAX as u64) as i64,
+                quarantined_at: entry.metadata.quarantined_at.clone(),
+                status: "isolated".into(),
+            };
+
+            let db_guard = state.db.lock();
+            let Ok(db) = db_guard else {
+                let _ = state
+                    .vault
+                    .restore_file(&entry.vault_file, Path::new(&entry.metadata.original_path));
+                return IpcResponse::err("DB_LOCK_ERROR", "Ошибка блокировки базы данных", true);
+            };
+            if let Err(e) = db.insert_quarantine(&record) {
+                let _ = state
+                    .vault
+                    .restore_file(&entry.vault_file, Path::new(&entry.metadata.original_path));
+                return IpcResponse::err("DB_ERROR", e.to_string(), false);
+            }
+
+            record_audit_event(
+                &db,
+                &ts,
+                now_unix,
+                "file-access",
+                "critical",
+                &format!("Файл помещён в карантин AES-256-GCM ({})", clean_threat),
+                &record.original_path,
+                &actor,
+                "Изолировано",
+                "quarantine",
+            );
+
+            if let Some(ref watcher) = state.realtime_watcher {
+                watcher.mark_alert_quarantined(&checked_path, &record.id);
+            }
+
+            IpcResponse::ok(serde_json::json!({
+                "item": record,
+                "encrypted_alg": "AES-256-GCM",
+            }))
+        }
+
+        IpcRequest::ListQuarantine => {
+            let Ok(db) = state.db.lock() else {
+                return IpcResponse::err("DB_LOCK_ERROR", "Ошибка блокировки базы данных", true);
+            };
+            let items = match db.list_quarantine_items() {
+                Ok(list) => list,
+                Err(e) => return IpcResponse::err("DB_ERROR", e.to_string(), false),
+            };
+            let events = db.list_quarantine_events(50).unwrap_or_default();
+            IpcResponse::ok(serde_json::json!({
+                "items": items,
+                "events": events,
+                "encrypted_alg": "AES-256-GCM",
             }))
         }
 
@@ -1087,6 +1976,14 @@ fn execute_request_sync(
                 }
             };
 
+            if record.status != "isolated" {
+                return IpcResponse::err(
+                    "CONFLICT",
+                    format!("Невозможно удалить объект в статусе '{}'", record.status),
+                    false,
+                );
+            }
+
             if let Err(err) = state.vault.purge_file(Path::new(&record.vault_file)) {
                 return IpcResponse::err("PURGE_FAILED", err, false);
             }
@@ -1100,7 +1997,7 @@ fn execute_request_sync(
                     "file-access",
                     "warning",
                     &format!("Безвозвратно удалён объект карантина {}", id),
-                    &record.vault_file,
+                    &record.original_path,
                     &actor,
                     "Изменено",
                     "quarantine",
@@ -1111,6 +2008,7 @@ fn execute_request_sync(
                 "id": id,
                 "status": "deleted",
                 "vault_file": record.vault_file,
+                "original_path": record.original_path,
             }))
         }
 
@@ -1850,6 +2748,11 @@ fn execute_request_sync(
             if let Ok(mut cfg) = state.config.lock() {
                 cfg.exclusions = exclusions_list.iter().map(|e| e.value.clone()).collect();
             }
+            if action == "add" {
+                if let Some(ref watcher) = state.realtime_watcher {
+                    watcher.mark_alert_excluded(&safe_value);
+                }
+            }
 
             IpcResponse::ok(serde_json::json!({
                 "action": action,
@@ -2286,6 +3189,12 @@ fn execute_request_sync(
                 target_section,
             );
 
+            if shield == "realtime_fs_guard" {
+                if let Some(ref watcher) = state.realtime_watcher {
+                    watcher.set_enabled(enabled);
+                }
+            }
+
             IpcResponse::ok(serde_json::json!({
                 "shield": shield,
                 "enabled": enabled,
@@ -2309,6 +3218,105 @@ fn execute_request_sync(
                 "ransomware_folder_shield": read_bool("ransomware_folder_shield"),
                 "web_extension_shield": read_bool("web_extension_shield"),
                 "self_protection_locked": read_bool("self_protection_locked"),
+            }))
+        }
+
+        IpcRequest::GetRealtimeAlerts => {
+            let (enabled, watched_roots, alerts) = if let Some(ref watcher) = state.realtime_watcher {
+                (
+                    watcher.is_enabled(),
+                    watcher.watched_roots(),
+                    watcher.list_alerts(),
+                )
+            } else {
+                (false, Vec::new(), Vec::new())
+            };
+            IpcResponse::ok(serde_json::json!({
+                "enabled": enabled,
+                "watched_roots": watched_roots,
+                "alerts": alerts,
+            }))
+        }
+
+        IpcRequest::SyncWatchRoots { user_roots } => {
+            if user_roots.len() > 8 {
+                return IpcResponse::err(
+                    "VALIDATION_ERROR",
+                    "Превышено допустимое число отслеживаемых папок (макс. 8)",
+                    false,
+                );
+            }
+            let mut valid_roots = Vec::with_capacity(user_roots.len());
+            for raw in user_roots {
+                let clean = match validate_local_path_str(&raw, 512, false) {
+                    Ok(p) => p,
+                    Err(err) => return IpcResponse::err("VALIDATION_ERROR", err, false),
+                };
+                let norm = clean.replace('/', "\\").to_ascii_lowercase();
+                let trimmed = norm.trim_end_matches('\\');
+                if trimmed.is_empty()
+                    || trimmed.len() <= 2
+                    || trimmed == "c:"
+                    || trimmed == r"c:\windows"
+                    || trimmed == r"c:\windows\system32"
+                    || trimmed == "/etc"
+                    || trimmed == "/usr"
+                {
+                    return IpcResponse::err(
+                        "VALIDATION_ERROR",
+                        "Мониторинг корневых и критических системных каталогов ОС запрещён",
+                        false,
+                    );
+                }
+                let pb = PathBuf::from(&clean);
+                if let Ok(meta) = std::fs::symlink_metadata(&pb) {
+                    if meta.file_type().is_symlink() {
+                        return IpcResponse::err(
+                            "VALIDATION_ERROR",
+                            "Символические ссылки в списке мониторинга запрещены",
+                            false,
+                        );
+                    }
+                    if meta.is_dir() {
+                        valid_roots.push(pb);
+                    }
+                }
+            }
+            let active_roots = if let Some(ref watcher) = state.realtime_watcher {
+                watcher.update_watched_roots(valid_roots)
+            } else {
+                Vec::new()
+            };
+            IpcResponse::ok(serde_json::json!({
+                "watched_roots": active_roots,
+            }))
+        }
+
+        IpcRequest::DismissRealtimeAlert { id } => {
+            if !is_valid_id(&id) {
+                return IpcResponse::err(
+                    "VALIDATION_ERROR",
+                    "Некорректный идентификатор оповещения реального времени",
+                    false,
+                );
+            }
+            let Some(ref watcher) = state.realtime_watcher else {
+                return IpcResponse::err(
+                    "UNAVAILABLE",
+                    "Наблюдатель файловой системы не инициализирован",
+                    false,
+                );
+            };
+            if !watcher.dismiss_alert(&id) {
+                return IpcResponse::err(
+                    "NOT_FOUND",
+                    "Оповещение с указанным идентификатором не найдено",
+                    false,
+                );
+            }
+            IpcResponse::ok(serde_json::json!({
+                "id": id,
+                "status": "dismissed",
             }))
         }
 

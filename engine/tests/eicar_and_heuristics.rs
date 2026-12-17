@@ -52,3 +52,78 @@ fn detects_high_entropy_and_office_macro_heuristics() {
     assert!(macro_report.office_macro_risk);
     assert!(macro_report.score >= 45);
 }
+
+#[test]
+fn scan_paths_with_progress_reports_live_updates_and_respects_cancel() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    let root_a = tempdir().expect("tempdir a");
+    let root_b = tempdir().expect("tempdir b");
+
+    let clean_path = root_a.path().join("clean_readme.txt");
+    std::fs::write(&clean_path, b"Plain harmless readme text for scanner verification.")
+        .expect("write clean file");
+
+    let eicar_path = root_b.path().join("eicar_drop.txt");
+    std::fs::write(
+        &eicar_path,
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+    )
+    .expect("write eicar file");
+
+    for i in 0..28 {
+        let extra = root_a.path().join(format!("sample_{}.txt", i));
+        std::fs::write(&extra, format!("Harmless file payload #{}", i).as_bytes())
+            .expect("write extra");
+    }
+
+    let engine = ScannerEngine::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut updates = Vec::new();
+    let results = engine.scan_paths_with_progress(
+        &[root_a.path().to_path_buf(), root_b.path().to_path_buf()],
+        &ScanConfig::default(),
+        Arc::clone(&cancel),
+        |u| updates.push(u),
+    );
+
+    assert_eq!(results.len(), 30);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| r.verdict == ThreatVerdict::Malicious)
+            .count(),
+        1
+    );
+    let last_update = updates.last().expect("at least one progress update");
+    assert!(last_update.discovery_complete);
+    assert_eq!(last_update.total_files_discovered, 30);
+    assert_eq!(last_update.files_scanned, 30);
+    assert_eq!(last_update.threats_found, 1);
+
+    // Проверка отмены во время сканирования
+    let cancel_mid = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_mid);
+    let single_thread_cfg = ScanConfig {
+        max_cpu_percent: 5.0,
+        ..ScanConfig::default()
+    };
+    let cancelled_results = engine.scan_paths_with_progress(
+        &[root_a.path().to_path_buf(), root_b.path().to_path_buf()],
+        &single_thread_cfg,
+        cancel_mid,
+        move |u| {
+            if u.files_scanned >= 2 {
+                cancel_trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(
+        cancelled_results.len() < 30,
+        "Expected cancelled scan to stop early, got {}",
+        cancelled_results.len()
+    );
+}
+

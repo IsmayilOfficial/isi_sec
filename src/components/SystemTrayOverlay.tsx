@@ -25,6 +25,7 @@ interface SystemTrayOverlayProps {
   onQuickScanFromTray: () => void;
   onToggleSetting: (key: keyof AppSettings) => void;
   onUpdateDatabases: () => void;
+  isDemoMode?: boolean;
 }
 
 export function SystemTrayOverlay({
@@ -41,6 +42,7 @@ export function SystemTrayOverlay({
   onQuickScanFromTray,
   onToggleSetting,
   onUpdateDatabases,
+  isDemoMode = false,
 }: SystemTrayOverlayProps) {
   const allProtected =
     settings.realtimeFsGuard &&
@@ -203,7 +205,9 @@ export function SystemTrayOverlay({
       </div>
 
       <div className="border-t border-slate-200/80 dark:border-slate-700/70 px-3.5 pt-2 pb-1 text-[11px] text-slate-500 dark:text-slate-400">
-        Служба SYSTEM активна в фоне
+        {isDemoMode
+          ? 'DEMO · Служба Windows не подключена'
+          : 'Служба SYSTEM активна в фоне'}
       </div>
     </div>
   );
@@ -233,6 +237,11 @@ export function SystemTrayOverlay({
       {/* Имитация рабочего стола Windows 11 при сворачивании в область уведомлений */}
       <div className="flex-1 flex items-center justify-center p-6">
         <div className="max-w-md w-full rounded-2xl bg-white/90 dark:bg-[#1C2028]/90 backdrop-blur-md border border-slate-200/90 dark:border-slate-800 p-7 text-center space-y-4">
+          {isDemoMode && (
+            <div className="text-[11px] font-mono font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-800/70 rounded-md px-2.5 py-1 inline-block">
+              DEMO · Браузерный предпросмотр
+            </div>
+          )}
           <div className="w-12 h-12 mx-auto rounded-xl bg-[#0067C0]/10 dark:bg-[#4CC2FF]/15 text-[#0067C0] dark:text-[#4CC2FF] flex items-center justify-center">
             {allProtected ? (
               <ShieldCheck className="w-6 h-6" />
@@ -245,7 +254,9 @@ export function SystemTrayOverlay({
               Окно исиSec свёрнуто в системный трей
             </h2>
             <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Служба защиты Windows (NT AUTHORITY\SYSTEM) продолжает мониторинг в фоне. Нажмите на значок щита в области уведомлений справа внизу, чтобы открыть контекстное меню или развернуть окно.
+              {isDemoMode
+                ? 'Режим DEMO в браузере: фоновая служба Windows не запущена. Нажмите на значок щита внизу справа, чтобы открыть меню или развернуть окно.'
+                : 'Служба защиты Windows (NT AUTHORITY\\SYSTEM) продолжает мониторинг в фоне. Нажмите на значок щита в области уведомлений справа внизу, чтобы открыть контекстное меню или развернуть окно.'}
             </p>
           </div>
           <div className="pt-1 flex flex-wrap items-center justify-center gap-2">

@@ -7,11 +7,12 @@ use heuristics::{analyze_heuristics, HeuristicReport, SensitivityLevel};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha256_db::{compute_file_sha256_chunked, Sha256Database, CHUNK_SIZE_BYTES};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::System;
@@ -56,6 +57,17 @@ pub struct FileScanResult {
     pub threat_name: Option<String>,
     pub yara_matches: Vec<YaraMatch>,
     pub heuristic: HeuristicReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanProgressUpdate {
+    pub total_files_discovered: u64,
+    pub discovery_complete: bool,
+    pub files_scanned: u64,
+    pub threats_found: u64,
+    pub current_file: String,
+    pub latest_result: Option<FileScanResult>,
+    pub cancelled: bool,
 }
 
 /// Неизменяемый снимок баз сигнатур и правил YARA.
@@ -261,21 +273,134 @@ impl ScannerEngine {
         config: &ScanConfig,
         cancel_flag: Arc<AtomicBool>,
     ) -> Vec<FileScanResult> {
+        self.scan_paths_with_progress(&[root.to_path_buf()], config, cancel_flag, |_| {})
+    }
+
+    /// Многопоточное сканирование набора корневых путей с живым прогрессом и мгновенной отменой.
+    pub fn scan_paths_with_progress<F>(
+        &self,
+        roots: &[PathBuf],
+        config: &ScanConfig,
+        cancel_flag: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Vec<FileScanResult>
+    where
+        F: FnMut(ScanProgressUpdate) + Send,
+    {
         let snap = self.snapshot();
-        let files: Vec<PathBuf> = WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .filter(|p| {
-                let s = p.to_string_lossy().to_ascii_lowercase();
-                !config
-                    .exclusions
-                    .iter()
-                    .any(|ex| s.starts_with(&ex.to_ascii_lowercase()))
+        let progress_cb = Mutex::new(on_progress);
+
+        let is_excluded = |path: &Path| -> bool {
+            let s = path.to_string_lossy().to_ascii_lowercase();
+            config.exclusions.iter().any(|ex| {
+                let ex_lower = ex.trim().to_ascii_lowercase();
+                if ex_lower.is_empty() {
+                    return false;
+                }
+                if ex_lower.starts_with('.') {
+                    s.ends_with(&ex_lower)
+                } else {
+                    s.starts_with(&ex_lower)
+                }
             })
-            .collect();
+        };
+
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+
+        for root in roots {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+                continue;
+            };
+            if root_meta.file_type().is_symlink() {
+                continue;
+            }
+            let canonical_or_raw = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !seen_roots.insert(canonical_or_raw) {
+                continue;
+            }
+
+            if root_meta.is_file() {
+                if !is_excluded(root) && seen_files.insert(root.to_path_buf()) {
+                    files.push(root.to_path_buf());
+                }
+                continue;
+            }
+
+            for entry_res in WalkDir::new(root).follow_links(false) {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.into_path();
+                if is_excluded(&path) {
+                    continue;
+                }
+                if seen_files.insert(path.clone()) {
+                    files.push(path);
+                    if files.len() % 32 == 0 {
+                        if let Ok(mut cb) = progress_cb.lock() {
+                            cb(ScanProgressUpdate {
+                                total_files_discovered: files.len() as u64,
+                                discovery_complete: false,
+                                files_scanned: 0,
+                                threats_found: 0,
+                                current_file: files
+                                    .last()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                latest_result: None,
+                                cancelled: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_discovered = files.len() as u64;
+        if cancel_flag.load(Ordering::Relaxed) {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb(ScanProgressUpdate {
+                    total_files_discovered: total_discovered,
+                    discovery_complete: true,
+                    files_scanned: 0,
+                    threats_found: 0,
+                    current_file: String::new(),
+                    latest_result: None,
+                    cancelled: true,
+                });
+            }
+            return Vec::new();
+        }
+
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb(ScanProgressUpdate {
+                total_files_discovered: total_discovered,
+                discovery_complete: true,
+                files_scanned: 0,
+                threats_found: 0,
+                current_file: files
+                    .first()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                latest_result: None,
+                cancelled: false,
+            });
+        }
+
+        if files.is_empty() {
+            return Vec::new();
+        }
 
         // Ограничиваем число потоков пула для соблюдения квоты <= 15% ЦП
         let safe_max_cpu = if config.max_cpu_percent.is_finite() {
@@ -295,7 +420,11 @@ impl ScannerEngine {
             .build()
             .expect("Создание пула потоков исиSec");
 
-        pool.install(|| {
+        let files_scanned_counter = AtomicU64::new(0);
+        let threats_counter = AtomicU64::new(0);
+        let sys_sampler = Mutex::new(System::new());
+
+        let collected = pool.install(|| {
             files
                 .par_iter()
                 .filter_map(|file_path| {
@@ -303,20 +432,53 @@ impl ScannerEngine {
                         return None;
                     }
                     let start = Instant::now();
-                    let result = Self::scan_file_with_snapshot(&snap, file_path, config).ok();
+                    let scan_res = Self::scan_file_with_snapshot(&snap, file_path, config).ok();
                     let elapsed = start.elapsed();
 
-                    // Программный троттлинг (duty-cycle pacing) + мониторинг общей загрузки CPU
-                    let mut sys = System::new();
-                    sys.refresh_cpu_usage();
-                    if sys.global_cpu_usage() > safe_max_cpu {
-                        let sleep_ms = (elapsed.as_millis() as u64).clamp(5, 45);
-                        thread::sleep(Duration::from_millis(sleep_ms));
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return None;
                     }
-                    result
+
+                    let scanned_now = files_scanned_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let threats_now = if let Some(ref res) = scan_res {
+                        if !matches!(res.verdict, ThreatVerdict::Clean) {
+                            threats_counter.fetch_add(1, Ordering::Relaxed) + 1
+                        } else {
+                            threats_counter.load(Ordering::Relaxed)
+                        }
+                    } else {
+                        threats_counter.load(Ordering::Relaxed)
+                    };
+
+                    if let Ok(mut cb) = progress_cb.lock() {
+                        cb(ScanProgressUpdate {
+                            total_files_discovered: total_discovered,
+                            discovery_complete: true,
+                            files_scanned: scanned_now,
+                            threats_found: threats_now,
+                            current_file: file_path.to_string_lossy().to_string(),
+                            latest_result: scan_res.clone(),
+                            cancelled: cancel_flag.load(Ordering::Relaxed),
+                        });
+                    }
+
+                    // Программный троттлинг (duty-cycle pacing) при превышении квоты CPU
+                    if scanned_now % 8 == 0 && !cancel_flag.load(Ordering::Relaxed) {
+                        if let Ok(mut sys) = sys_sampler.lock() {
+                            sys.refresh_cpu_usage();
+                            if sys.global_cpu_usage() > safe_max_cpu {
+                                let sleep_ms = (elapsed.as_millis() as u64).clamp(5, 45);
+                                thread::sleep(Duration::from_millis(sleep_ms));
+                            }
+                        }
+                    }
+
+                    scan_res
                 })
                 .collect()
-        })
+        });
+
+        collected
     }
 }
 

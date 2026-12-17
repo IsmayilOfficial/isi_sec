@@ -1,15 +1,38 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 export type TrayActionEvent =
   | { type: 'navigate'; section: string }
+  | { type: 'start-quick-scan' }
   | { type: 'toggle-setting'; key: string; value: boolean }
   | { type: 'request-toggle-shield'; key: string; value: boolean }
-  | { type: 'update-databases' };
+  | { type: 'update-databases' }
+  | { type: 'realtime-alert'; alert: Record<string, unknown> };
 
 contextBridge.exposeInMainWorld('isiSecBridge', {
   getServiceStatus: () => ipcRenderer.invoke('isisec:service-call', 'GetStatus', {}),
   scanPath: (targetPath: string) =>
     ipcRenderer.invoke('isisec:service-call', 'ScanPath', { path: targetPath }),
+  startScan: (params: { mode: 'quick' | 'full' | 'custom'; path?: string }) =>
+    ipcRenderer.invoke('isisec:service-call', 'StartScan', params),
+  getScanProgress: (scanId: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'GetScanProgress', { scan_id: scanId }),
+  cancelScan: (scanId: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'CancelScan', { scan_id: scanId }),
+  getQuickScanRoots: () => ipcRenderer.invoke('isisec:get-quick-scan-roots'),
+  quarantineFile: (params: { path: string; threatName?: string; detectionLayer?: string }) =>
+    ipcRenderer.invoke('isisec:service-call', 'QuarantineFile', {
+      path: params.path,
+      threat_name: params.threatName,
+      detection_layer: params.detectionLayer,
+    }),
+  listQuarantine: () => ipcRenderer.invoke('isisec:service-call', 'ListQuarantine', {}),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
   restoreQuarantine: (id: string, pin?: string) =>
     ipcRenderer.invoke('isisec:service-call', 'RestoreQuarantine', { id, pin }),
   deleteQuarantine: (id: string) =>
@@ -29,6 +52,19 @@ contextBridge.exposeInMainWorld('isiSecBridge', {
   setShieldState: (shield: string, enabled: boolean, pin?: string) =>
     ipcRenderer.invoke('isisec:service-call', 'SetShieldState', { shield, enabled, pin }),
   getShieldStates: () => ipcRenderer.invoke('isisec:service-call', 'GetShieldStates', {}),
+  getRealtimeAlerts: () => ipcRenderer.invoke('isisec:service-call', 'GetRealtimeAlerts', {}),
+  syncWatchRoots: (userRoots?: string[]) =>
+    ipcRenderer.invoke('isisec:service-call', 'SyncWatchRoots', {
+      ...(userRoots ? { user_roots: userRoots } : {}),
+    }),
+  dismissRealtimeAlert: (id: string) =>
+    ipcRenderer.invoke('isisec:service-call', 'DismissRealtimeAlert', { id }),
+  showTrayNotification: (params: {
+    title: string;
+    body: string;
+    section?: string;
+    urgent?: boolean;
+  }) => ipcRenderer.invoke('isisec:show-tray-notification', params),
   manageExclusion: (params: {
     action: 'add' | 'remove';
     kind: 'path' | 'sha256' | 'extension';

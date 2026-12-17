@@ -131,6 +131,44 @@ pub fn validate_safe_restore_path(restore_path: &Path) -> Result<PathBuf, String
     Ok(restore_path.to_path_buf())
 }
 
+/// Проверяет допустимость исходного пути для помещения файла в карантин (блокирует системные каталоги, хранилище/БД службы, UNC, symlink и обход '..').
+pub fn validate_safe_quarantine_source(
+    source_path: &Path,
+    vault_dir: &Path,
+    db_path: &Path,
+) -> Result<PathBuf, String> {
+    let checked = validate_safe_restore_path(source_path)?;
+
+    let meta = fs::symlink_metadata(&checked)
+        .map_err(|_| "Файл для помещения в карантин не найден".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("Операции с символическими ссылками (symlink/junction) запрещены".into());
+    }
+    if !meta.is_file() {
+        return Err("В карантин можно поместить только обычный файл".into());
+    }
+    if meta.len() > MAX_QUARANTINE_FILE_BYTES {
+        return Err("Размер файла превышает предел карантина (256 МиБ)".into());
+    }
+
+    let canonical_src =
+        fs::canonicalize(&checked).map_err(|e| format!("Ошибка доступа к файлу: {}", e))?;
+    if let Ok(canonical_vault) = fs::canonicalize(vault_dir) {
+        if canonical_src.starts_with(&canonical_vault) {
+            return Err("Нельзя повторно изолировать файлы из хранилища карантина".into());
+        }
+    }
+    if let Some(db_parent) = db_path.parent() {
+        if let Ok(canonical_db_dir) = fs::canonicalize(db_parent) {
+            if canonical_src.starts_with(&canonical_db_dir) {
+                return Err("Нельзя изолировать внутренние файлы базы данных службы".into());
+            }
+        }
+    }
+
+    Ok(checked)
+}
+
 #[cfg(windows)]
 fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::core::PCWSTR;
@@ -663,5 +701,40 @@ mod tests {
         assert!(validate_safe_restore_path(Path::new(r"C:\Users\alice\..\Windows\x.dll")).is_err());
         assert!(validate_safe_restore_path(Path::new("/etc/passwd")).is_err());
         assert!(validate_safe_restore_path(Path::new("/usr/bin/sudo")).is_err());
+    }
+
+    #[test]
+    fn test_validate_safe_quarantine_source_security_boundaries() {
+        let dir = test_temp_dir("src_validation");
+        let vault_dir = dir.join("quarantine");
+        let db_dir = dir.join("data");
+        let db_path = db_dir.join("isisec.db");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&db_dir).unwrap();
+
+        let valid_file = dir.join("eicar_sample.txt");
+        fs::write(
+            &valid_file,
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+        )
+        .unwrap();
+        let validated = validate_safe_quarantine_source(&valid_file, &vault_dir, &db_path).unwrap();
+        assert_eq!(validated, valid_file);
+
+        // Запрещён карантин файла из самого хранилища карантина или папки SQLite БД
+        let vault_inner = vault_dir.join("abc.isq");
+        fs::write(&vault_inner, b"vault-data").unwrap();
+        assert!(validate_safe_quarantine_source(&vault_inner, &vault_dir, &db_path).is_err());
+
+        let db_inner = db_dir.join("isisec.db");
+        fs::write(&db_inner, b"sqlite-data").unwrap();
+        assert!(validate_safe_quarantine_source(&db_inner, &vault_dir, &db_path).is_err());
+
+        // Директории, отсутствующие файлы и защищённые пути запрещены
+        assert!(validate_safe_quarantine_source(&dir, &vault_dir, &db_path).is_err());
+        assert!(validate_safe_quarantine_source(&dir.join("missing.bin"), &vault_dir, &db_path).is_err());
+        assert!(validate_safe_quarantine_source(Path::new(r"C:\Windows\System32\cmd.exe"), &vault_dir, &db_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { CloudDownload, Menu, ScanSearch, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Archive,
+  CloudDownload,
+  Menu,
+  ScanSearch,
+  X,
+} from 'lucide-react';
 import { ArchitectureView } from './components/ArchitectureView';
 import { DashboardView } from './components/DashboardView';
 import { QuarantineView } from './components/QuarantineView';
@@ -16,8 +23,6 @@ import {
   INITIAL_EXCLUSIONS,
   INITIAL_FIREWALL_RULES,
   INITIAL_PROTECTED_FOLDERS,
-  INITIAL_QUARANTINE,
-  INITIAL_QUARANTINE_LOGS,
   INITIAL_SCAN_HISTORY,
   INITIAL_SETTINGS,
   INITIAL_SYSTEM_EVENTS,
@@ -33,6 +38,19 @@ import {
   runBackgroundQuarantinePurgeCheck,
   syncQuarantineAutoPurgePreference,
 } from './utils/quarantineRetention';
+import {
+  deleteQuarantineViaService,
+  fetchQuarantineFromService,
+  hasDesktopServiceBridge,
+  quarantineFileViaService,
+} from './utils/quarantineService';
+import {
+  dismissRealtimeAlertViaService,
+  fetchRealtimeAlertsFromService,
+  hasRealtimeServiceBridge,
+  syncWatchRootsViaService,
+  type RealtimeDetectionAlert,
+} from './utils/realtimeService';
 import { resolveThemeForTime, shouldTriggerScheduledScan } from './utils/scheduleUtils';
 import { playAlertSound } from './utils/soundAlerts';
 import {
@@ -43,7 +61,6 @@ import {
   isProtectedSystemPath,
   isValidQuarantineId,
   sanitizeFirewallRulesFromStorage,
-  sanitizeQuarantineFromStorage,
   sanitizeSettingsFromStorage,
   sanitizeTrustedCertsFromStorage,
   scrubSensitiveTamperKeysFromStorage,
@@ -132,20 +149,26 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [quarantineItems, setQuarantineItems] = useState<QuarantineItem[]>(() => {
-    try {
-      const saved = localStorage.getItem('isisec_quarantine');
-      return saved
-        ? sanitizeQuarantineFromStorage(JSON.parse(saved), INITIAL_QUARANTINE)
-        : INITIAL_QUARANTINE;
-    } catch {
-      return INITIAL_QUARANTINE;
-    }
-  });
+  const isDemoMode = !hasDesktopServiceBridge();
+  const [quarantineItems, setQuarantineItems] = useState<QuarantineItem[]>([]);
   const quarantineItemsRef = useRef<QuarantineItem[]>(quarantineItems);
   quarantineItemsRef.current = quarantineItems;
 
-  const [quarantineLogs, setQuarantineLogs] = useState<QuarantineLogEntry[]>(INITIAL_QUARANTINE_LOGS);
+  const [quarantineLogs, setQuarantineLogs] = useState<QuarantineLogEntry[]>([]);
+  const [quarantineServiceStatus, setQuarantineServiceStatus] = useState<
+    'loading' | 'connected' | 'unavailable' | 'error'
+  >(() => (hasDesktopServiceBridge() ? 'loading' : 'unavailable'));
+  const [quarantineServiceError, setQuarantineServiceError] = useState<string | null>(null);
+  const [quarantineBusyId, setQuarantineBusyId] = useState<string | null>(null);
+  const [watchedRoots, setWatchedRoots] = useState<string[]>([]);
+  const [realtimeAlerts, setRealtimeAlerts] = useState<RealtimeDetectionAlert[]>([]);
+  const [realtimeWatcherEnabled, setRealtimeWatcherEnabled] = useState<boolean>(true);
+  const [realtimeServiceStatus, setRealtimeServiceStatus] = useState<
+    'loading' | 'connected' | 'unavailable' | 'error'
+  >(() => (hasRealtimeServiceBridge() ? 'loading' : 'unavailable'));
+  const [realtimeServiceError, setRealtimeServiceError] = useState<string | null>(null);
+  const [busyRealtimeAlertId, setBusyRealtimeAlertId] = useState<string | null>(null);
+  const seenPendingAlertIdsRef = useRef<Set<string>>(new Set());
   const [scanHistory, setScanHistory] = useState<ScanHistoryEntry[]>(INITIAL_SCAN_HISTORY);
   const [protectedFolders, setProtectedFolders] =
     useState<ProtectedFolder[]>(INITIAL_PROTECTED_FOLDERS);
@@ -204,6 +227,7 @@ export default function App() {
   const trayToastTimerRef = useRef<number | null>(null);
   const [isMinimizedToTray, setIsMinimizedToTray] = useState(false);
   const [trayMenuOpen, setTrayMenuOpen] = useState(false);
+  const [autoTriggerQuickScan, setAutoTriggerQuickScan] = useState(false);
 
   const [tamperStatus, setTamperStatus] = useState<TamperStatus>({
     configured: false,
@@ -227,9 +251,99 @@ export default function App() {
   const [tamperModalError, setTamperModalError] = useState<string | null>(null);
   const [isTamperSubmitting, setIsTamperSubmitting] = useState(false);
 
+  const refreshQuarantineFromService = async () => {
+    if (!hasDesktopServiceBridge()) {
+      setQuarantineItems([]);
+      setQuarantineLogs([]);
+      setQuarantineServiceStatus('unavailable');
+      setQuarantineServiceError(
+        'Системная служба Windows (isiSecService) недоступна в браузерном предпросмотре DEMO.',
+      );
+      return;
+    }
+
+    setQuarantineServiceStatus((prev) => (prev === 'connected' ? prev : 'loading'));
+    const res = await fetchQuarantineFromService();
+    if (res.ok) {
+      setQuarantineItems(res.items);
+      setQuarantineLogs(res.logs);
+      setQuarantineServiceStatus('connected');
+      setQuarantineServiceError(null);
+    } else if (res.unavailable) {
+      setQuarantineItems([]);
+      setQuarantineLogs([]);
+      setQuarantineServiceStatus('unavailable');
+      setQuarantineServiceError(res.error ?? null);
+    } else {
+      setQuarantineItems([]);
+      setQuarantineLogs([]);
+      setQuarantineServiceStatus('error');
+      setQuarantineServiceError(
+        res.error ?? 'Не удалось получить список карантина от службы Windows.',
+      );
+    }
+  };
+
+  const refreshRealtimeAlerts = async () => {
+    if (!hasRealtimeServiceBridge()) {
+      setWatchedRoots([]);
+      setRealtimeAlerts([]);
+      setRealtimeServiceStatus('unavailable');
+      setRealtimeServiceError(
+        'Системный наблюдатель ФС (isiSecService) недоступен в браузерном режиме DEMO.',
+      );
+      return;
+    }
+
+    setRealtimeServiceStatus((prev) => (prev === 'connected' ? prev : 'loading'));
+    const res = await fetchRealtimeAlertsFromService();
+    if (res.ok) {
+      setRealtimeWatcherEnabled(res.enabled);
+      setWatchedRoots(res.watchedRoots);
+      setRealtimeAlerts(res.alerts);
+      setRealtimeServiceStatus('connected');
+      setRealtimeServiceError(null);
+
+      const newPending = res.alerts.filter(
+        (a) => a.status === 'pending' && !seenPendingAlertIdsRef.current.has(a.id),
+      );
+      if (newPending.length > 0) {
+        for (const alert of newPending) {
+          seenPendingAlertIdsRef.current.add(alert.id);
+        }
+        const latest = newPending[0];
+        void playAlertSound('threat', settings);
+        notifyUser(
+          `Обнаружена угроза «${latest.threatName}» в файле «${latest.fileName}». Файл не удалён — рекомендуем поместить в карантин.`,
+          true,
+        );
+      }
+    } else if (res.unavailable) {
+      setRealtimeServiceStatus('unavailable');
+      setRealtimeServiceError(res.error ?? null);
+    } else {
+      setRealtimeServiceStatus('error');
+      setRealtimeServiceError(
+        res.error ?? 'Не удалось получить статус наблюдателя ФС от службы.',
+      );
+    }
+  };
+
+  const refreshRealtimeAlertsRef = useRef(refreshRealtimeAlerts);
+  refreshRealtimeAlertsRef.current = refreshRealtimeAlerts;
+
   useEffect(() => {
     scrubSensitiveTamperKeysFromStorage();
+    localStorage.removeItem('isisec_quarantine');
     let cancelled = false;
+    void refreshQuarantineFromService();
+    if (hasRealtimeServiceBridge()) {
+      void syncWatchRootsViaService().finally(() => {
+        if (!cancelled) void refreshRealtimeAlertsRef.current();
+      });
+    } else {
+      void refreshRealtimeAlertsRef.current();
+    }
     void fetchTamperStatus().then((st) => {
       if (!cancelled) setTamperStatus(st);
     });
@@ -238,9 +352,15 @@ export default function App() {
         if (!cancelled) setTamperStatus(st);
       });
     }, 5000);
+    const rtTimer = window.setInterval(() => {
+      if (!cancelled && hasRealtimeServiceBridge()) {
+        void refreshRealtimeAlertsRef.current();
+      }
+    }, 2500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.clearInterval(rtTimer);
     };
   }, []);
 
@@ -326,10 +446,6 @@ export default function App() {
   }, [settings, quarantineItems.length, dbVersion]);
 
   useEffect(() => {
-    localStorage.setItem('isisec_quarantine', JSON.stringify(quarantineItems));
-  }, [quarantineItems]);
-
-  useEffect(() => {
     localStorage.setItem('isisec_trusted_certs', JSON.stringify(trustedCertificates));
   }, [trustedCertificates]);
 
@@ -388,6 +504,10 @@ export default function App() {
       if (action.type === 'navigate' && action.section) {
         setIsMinimizedToTray(false);
         setActiveSection(action.section as NavSection);
+      } else if (action.type === 'start-quick-scan') {
+        setIsMinimizedToTray(false);
+        setActiveSection('scanner');
+        setAutoTriggerQuickScan(true);
       } else if (action.type === 'request-toggle-shield' && action.key) {
         setIsMinimizedToTray(false);
         toggleSettingRef.current(action.key as keyof AppSettings);
@@ -400,6 +520,8 @@ export default function App() {
         }
       } else if (action.type === 'update-databases') {
         void handleUpdateDatabases('manual');
+      } else if (action.type === 'realtime-alert') {
+        void refreshRealtimeAlertsRef.current();
       }
     });
   }, []);
@@ -408,31 +530,21 @@ export default function App() {
     const timer = window.setInterval(() => {
       const now = new Date();
       if (shouldTriggerScheduledScan(settings.scanSchedule, settings.gamingDndMode, now)) {
+        if (isDemoMode) {
+          return;
+        }
         const stamp = formatNow();
-        const modeLabel =
-          settings.scanSchedule.scanMode === 'full'
-            ? 'Полное'
-            : settings.scanSchedule.scanMode === 'custom'
-              ? 'Выборочное'
-              : 'Быстрое';
-        const filesCount =
-          settings.scanSchedule.scanMode === 'full'
-            ? 124600
-            : settings.scanSchedule.scanMode === 'custom'
-              ? 920
-              : 4410;
-        handleRecordScanSession(modeLabel, filesCount, 0, 14);
         setSettings((prev) => ({
           ...prev,
           scanSchedule: { ...prev.scanSchedule, lastRunAt: stamp },
         }));
-        notifyUser(
-          `Плановое сканирование (${modeLabel.toLowerCase()}) выполнено. Угроз не обнаружено.`,
-        );
+        setActiveSection('scanner');
+        setAutoTriggerQuickScan(true);
+        notifyUser('Запущено плановое сканирование через системную службу isiSecService.');
       }
     }, 30000);
     return () => window.clearInterval(timer);
-  }, [settings.scanSchedule, settings.gamingDndMode]);
+  }, [settings.scanSchedule, settings.gamingDndMode, isDemoMode]);
 
   const dispatchTrayNotification = (title: string, message: string, critical: boolean) => {
     if (!settings.trayNotificationsEnabled) return;
@@ -441,11 +553,17 @@ export default function App() {
         showTrayNotification?: (payload: {
           title: string;
           body: string;
-          critical: boolean;
+          section?: string;
+          urgent?: boolean;
         }) => Promise<unknown>;
       };
     }).isiSecBridge;
-    void bridge?.showTrayNotification?.({ title, body: message, critical });
+    void bridge?.showTrayNotification?.({
+      title,
+      body: message,
+      section: critical ? 'realtime' : 'overview',
+      urgent: critical,
+    });
 
     const toastId = `tray-${Date.now()}`;
     setTrayToast({
@@ -621,6 +739,10 @@ export default function App() {
             );
             if (res.ok) {
               setSettings((prev) => ({ ...prev, [key]: false }));
+              if (key === 'realtimeFsGuard') {
+                setRealtimeWatcherEnabled(false);
+                void refreshRealtimeAlerts();
+              }
               pushSystemEvent({
                 category: 'service',
                 severity: 'critical',
@@ -644,6 +766,10 @@ export default function App() {
       ).then((res) => {
         if (res.ok) {
           setSettings((prev) => ({ ...prev, [key]: true }));
+          if (key === 'realtimeFsGuard') {
+            setRealtimeWatcherEnabled(true);
+            void refreshRealtimeAlerts();
+          }
           pushSystemEvent({
             category: 'service',
             severity: 'info',
@@ -745,30 +871,21 @@ export default function App() {
       const checkedAt = formatNow();
       setLastQuarantinePurgeCheck(checkedAt);
 
-      if (result.expiredItems.length > 0) {
-        const expiredIds = new Set(result.expiredItems.map((item) => item.id));
-        const bridge = (window as unknown as {
-          isiSecBridge?: { deleteQuarantine?: (id: string) => Promise<unknown> };
-        }).isiSecBridge;
-
-        for (const expired of result.expiredItems) {
-          void bridge?.deleteQuarantine?.(expired.id);
+      if (result.via === 'unavailable') {
+        if (reason === 'manual') {
+          notifyUser(
+            result.error ||
+              'Автоочистка карантина недоступна без подключения к службе Windows.',
+            true,
+          );
         }
+        return;
+      }
 
-        setQuarantineItems((prev) => prev.filter((item) => !expiredIds.has(item.id)));
-        setQuarantineLogs((prev) => [
-          ...result.expiredItems.map((item, idx) => ({
-            id: `ql-auto-${Date.now()}-${idx}`,
-            timestamp: checkedAt,
-            action: 'Автоочистка' as const,
-            fileName: item.fileName,
-            details: `Удалён фоновым таймером (срок хранения в карантине превысил ${QUARANTINE_RETENTION_DAYS} дн.)`,
-          })),
-          ...prev,
-        ]);
-
+      if (result.purgedFromServiceCount > 0) {
+        await refreshQuarantineFromService();
         notifyUser(
-          `Автоочистка карантина: удалено ${result.expiredItems.length} файл(ов) старше ${QUARANTINE_RETENTION_DAYS} дней.`,
+          `Автоочистка карантина: удалено ${result.purgedFromServiceCount} файл(ов) старше ${QUARANTINE_RETENTION_DAYS} дней.`,
         );
       } else if (reason === 'manual') {
         notifyUser(
@@ -789,47 +906,118 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [settings.quarantineAutoPurge30d]);
 
-  const handleQuarantineResult = (result: FileScanResult) => {
-    const id = `q-${Date.now()}`;
-    const newItem: QuarantineItem = {
-      id,
-      fileName: result.fileName,
-      originalPath: result.filePath,
-      vaultFile: `C:\\ProgramData\\isiSec\\Quarantine\\${id}.isq`,
-      sha256: result.sha256,
-      threatName: result.threatName || 'Обнаруженная угроза',
-      detectionLayer: result.detectionLayer || 'Эвристика',
-      sizeBytes: result.sizeBytes,
-      quarantinedAt: formatNow(),
-      encryptedAlg: 'AES-256-GCM',
-    };
-    setQuarantineItems((prev) => [newItem, ...prev]);
-    setQuarantineLogs((prev) => [
-      {
-        id: `ql-${Date.now()}`,
-        timestamp: formatNow(),
-        action: 'Изоляция',
-        fileName: result.fileName,
-        details: `Помещён в AES-256-GCM карантин (${newItem.detectionLayer})`,
-      },
-      ...prev,
-    ]);
-    pushSystemEvent({
-      category: 'file-access',
-      severity: 'critical',
-      title: `Изоляция опасного файла в зашифрованное хранилище (${result.threatName || 'угроза'})`,
-      target: result.filePath,
-      processName: result.fileName,
-      outcome: 'Изолировано',
-      targetSection: 'quarantine',
-    });
-    void playAlertSound('threat', settings);
-    notifyUser(`Файл «${result.fileName}» изолирован в карантин.`, true);
+  const handleQuarantineResult = async (result: FileScanResult): Promise<boolean> => {
+    if (!hasDesktopServiceBridge()) {
+      notifyUser(
+        'Перемещение файла в зашифрованный карантин недоступно в браузерном режиме DEMO (требуется служба Windows isiSecService).',
+        true,
+      );
+      return false;
+    }
+    if (!result.filePath || result.filePath.startsWith('DEMO://')) {
+      notifyUser(
+        'Для помещения в карантин выберите реальный файл на диске — тестовые виртуальные образцы не имеют пути на диске.',
+        true,
+      );
+      return false;
+    }
+
+    setQuarantineBusyId(result.id);
+    try {
+      const res = await quarantineFileViaService({
+        path: result.filePath,
+        threatName: result.threatName || undefined,
+        detectionLayer: result.detectionLayer || undefined,
+      });
+      if (!res.ok) {
+        notifyUser(
+          res.error || 'Служба отклонила помещение файла в карантин.',
+          true,
+        );
+        return false;
+      }
+
+      await Promise.all([refreshQuarantineFromService(), refreshRealtimeAlerts()]);
+      pushSystemEvent({
+        category: 'file-access',
+        severity: 'critical',
+        title: `Изоляция опасного файла в зашифрованное хранилище (${result.threatName || 'угроза'})`,
+        target: result.filePath,
+        processName: result.fileName,
+        outcome: 'Изолировано',
+        targetSection: 'quarantine',
+      });
+      void playAlertSound('threat', settings);
+      notifyUser(`Файл «${result.fileName}» перемещён в зашифрованный карантин.`, true);
+      return true;
+    } finally {
+      setQuarantineBusyId((curr) => (curr === result.id ? null : curr));
+    }
   };
 
-  const handleRestoreQuarantine = (id: string) => {
+  const handleQuarantineRealtimeAlert = async (alert: RealtimeDetectionAlert) => {
+    if (!hasDesktopServiceBridge()) {
+      notifyUser(
+        'Изоляция обнаруженного файла в карантин недоступна в браузерном режиме DEMO.',
+        true,
+      );
+      return;
+    }
+    setBusyRealtimeAlertId(alert.id);
+    try {
+      const res = await quarantineFileViaService({
+        path: alert.path,
+        threatName: alert.threatName,
+        detectionLayer: alert.detectionLayer,
+      });
+      if (!res.ok) {
+        notifyUser(res.error || 'Служба отклонила помещение файла в карантин.', true);
+        return;
+      }
+      await Promise.all([refreshQuarantineFromService(), refreshRealtimeAlerts()]);
+      pushSystemEvent({
+        category: 'file-access',
+        severity: 'critical',
+        title: `Изоляция угрозы реального времени (${alert.threatName})`,
+        target: alert.path,
+        processName: alert.fileName,
+        outcome: 'Изолировано',
+        targetSection: 'quarantine',
+      });
+      void playAlertSound('threat', settings);
+      notifyUser(`Файл «${alert.fileName}» помещён в зашифрованный карантин.`);
+    } finally {
+      setBusyRealtimeAlertId((curr) => (curr === alert.id ? null : curr));
+    }
+  };
+
+  const handleDismissRealtimeAlert = async (alert: RealtimeDetectionAlert) => {
+    if (!hasRealtimeServiceBridge()) {
+      return;
+    }
+    setBusyRealtimeAlertId(alert.id);
+    try {
+      const res = await dismissRealtimeAlertViaService(alert.id);
+      if (!res.ok) {
+        notifyUser(res.error || 'Не удалось скрыть оповещение.', true);
+        return;
+      }
+      await refreshRealtimeAlerts();
+    } finally {
+      setBusyRealtimeAlertId((curr) => (curr === alert.id ? null : curr));
+    }
+  };
+
+  const handleRestoreQuarantine = async (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
     if (!target || !isValidQuarantineId(target.id)) return;
+    if (!hasDesktopServiceBridge()) {
+      notifyUser(
+        'Восстановление из карантина недоступно в браузерном режиме DEMO.',
+        true,
+      );
+      return;
+    }
     if (isProtectedSystemPath(target.originalPath)) {
       pushSystemEvent({
         category: 'file-access',
@@ -847,7 +1035,7 @@ export default function App() {
       return;
     }
 
-    void executeTamperGated(
+    await executeTamperGated(
       {
         title: `Восстановление из карантина: ${target.fileName}`,
         description:
@@ -857,66 +1045,60 @@ export default function App() {
         targetSection: 'quarantine',
       },
       async (pin) => {
-        const res = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
-          bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
-        );
-        if (res.ok) {
-          setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
-          setQuarantineLogs((prev) => [
-            {
-              id: `ql-${Date.now()}`,
-              timestamp: formatNow(),
-              action: 'Восстановление',
-              fileName: target.fileName,
-              details: `Восстановлен в ${target.originalPath}`,
-            },
-            ...prev,
-          ]);
-          pushSystemEvent({
-            category: 'file-access',
-            severity: 'warning',
-            title: 'Восстановление изолированного файла из карантина',
-            target: target.originalPath,
-            processName: 'isiSecService.exe',
-            outcome: 'Разрешено',
-            targetSection: 'quarantine',
-          });
-          notifyUser(`Файл «${target.fileName}» расшифрован и восстановлен.`);
+        setQuarantineBusyId(id);
+        try {
+          const res = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
+            bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
+          );
+          if (res.ok) {
+            await refreshQuarantineFromService();
+            pushSystemEvent({
+              category: 'file-access',
+              severity: 'warning',
+              title: 'Восстановление изолированного файла из карантина',
+              target: target.originalPath,
+              processName: 'isiSecService.exe',
+              outcome: 'Разрешено',
+              targetSection: 'quarantine',
+            });
+            notifyUser(`Файл «${target.fileName}» расшифрован и восстановлен.`);
+          }
+          return res;
+        } finally {
+          setQuarantineBusyId((curr) => (curr === id ? null : curr));
         }
-        return res;
       },
     );
   };
 
-  const handleDeleteQuarantine = (id: string) => {
+  const handleDeleteQuarantine = async (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
     if (!target || !isValidQuarantineId(target.id)) return;
-    const bridge = (window as unknown as {
-      isiSecBridge?: { deleteQuarantine?: (itemId: string) => Promise<unknown> };
-    }).isiSecBridge;
-    void bridge?.deleteQuarantine?.(id);
+    setQuarantineBusyId(id);
+    try {
+      const res = await deleteQuarantineViaService(id);
+      if (!res.ok) {
+        notifyUser(
+          res.error || 'Не удалось удалить файл из хранилища карантина.',
+          true,
+        );
+        return;
+      }
 
-    setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
-    setQuarantineLogs((prev) => [
-      {
-        id: `ql-${Date.now()}`,
-        timestamp: formatNow(),
-        action: 'Удаление',
-        fileName: target.fileName,
-        details: 'Файл перезаписан нулями и окончательно удалён',
-      },
-      ...prev,
-    ]);
-    pushSystemEvent({
-      category: 'file-access',
-      severity: 'warning',
-      title: `Безвозвратное удаление контейнера угрозы из карантина`,
-      target: target.vaultFile,
-      processName: 'isiSecService.exe',
-      outcome: 'Изменено',
-      targetSection: 'quarantine',
-    });
-    notifyUser(`Файл «${target.fileName}» окончательно удалён.`);
+      await refreshQuarantineFromService();
+      pushSystemEvent({
+        category: 'file-access',
+        severity: 'warning',
+        title: 'Безвозвратное удаление контейнера угрозы из карантина',
+        target: target.originalPath,
+        processName: 'isiSecService.exe',
+        outcome: 'Изменено',
+        targetSection: 'quarantine',
+      });
+      notifyUser(`Файл «${target.fileName}» окончательно удалён из хранилища службы.`);
+    } finally {
+      setQuarantineBusyId((curr) => (curr === id ? null : curr));
+    }
   };
 
   const handleQuarantineCloudCheckComplete = (
@@ -943,9 +1125,16 @@ export default function App() {
     );
   };
 
-  const handleRestoreAndExcludeQuarantine = (id: string) => {
+  const handleRestoreAndExcludeQuarantine = async (id: string) => {
     const target = quarantineItems.find((i) => i.id === id);
     if (!target || !isValidQuarantineId(target.id)) return;
+    if (!hasDesktopServiceBridge()) {
+      notifyUser(
+        'Восстановление и исключение недоступны в браузерном режиме DEMO.',
+        true,
+      );
+      return;
+    }
     if (isProtectedSystemPath(target.originalPath)) {
       notifyUser(
         `Восстановление и исключение «${target.fileName}» отклонено: защищённый системный путь.`,
@@ -954,7 +1143,7 @@ export default function App() {
       return;
     }
 
-    void executeTamperGated(
+    await executeTamperGated(
       {
         title: `Восстановление и добавление в исключения: ${target.fileName}`,
         description:
@@ -964,59 +1153,54 @@ export default function App() {
         targetSection: 'quarantine',
       },
       async (pin) => {
-        const resRestore = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
-          bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
-        );
-        if (!resRestore.ok) return resRestore;
+        setQuarantineBusyId(id);
+        try {
+          const resRestore = await authorizeProtectedOperation('quarantine', pin, (bridge) =>
+            bridge.restoreQuarantine?.(id, pin) ?? Promise.resolve(undefined),
+          );
+          if (!resRestore.ok) return resRestore;
 
-        const resExcl = await authorizeProtectedOperation('exclusion', pin, (bridge) =>
-          bridge.manageExclusion?.({
-            action: 'add',
-            kind: 'sha256',
-            value: target.sha256,
-            pin,
-          }) ?? Promise.resolve(undefined),
-        );
-        if (!resExcl.ok) return resExcl;
-
-        setQuarantineItems((prev) => prev.filter((i) => i.id !== id));
-        setExclusions((prev) => {
-          if (prev.some((e) => e.value.toLowerCase() === target.sha256.toLowerCase())) {
-            return prev;
-          }
-          return [
-            {
-              id: `ex-${Date.now()}`,
-              kind: 'SHA-256',
+          const resExcl = await authorizeProtectedOperation('exclusion', pin, (bridge) =>
+            bridge.manageExclusion?.({
+              action: 'add',
+              kind: 'sha256',
               value: target.sha256,
-              addedAt: formatNow(),
-            },
-            ...prev,
-          ];
-        });
-        setQuarantineLogs((prev) => [
-          {
-            id: `ql-${Date.now()}`,
-            timestamp: formatNow(),
-            action: 'Восстановление',
-            fileName: target.fileName,
-            details: `Восстановлен в ${target.originalPath}; SHA-256 добавлен в исключения как ложноположительное`,
-          },
-          ...prev,
-        ]);
-        pushSystemEvent({
-          category: 'file-access',
-          severity: 'warning',
-          title: `Восстановление и исключение SHA-256 файла ${target.fileName}`,
-          target: target.originalPath,
-          processName: 'isiSecService.exe',
-          outcome: 'Разрешено',
-          targetSection: 'quarantine',
-        });
-        notifyUser(
-          `Файл «${target.fileName}» восстановлен, а его SHA-256 добавлен в исключения.`,
-        );
-        return resExcl;
+              pin,
+            }) ?? Promise.resolve(undefined),
+          );
+          await refreshQuarantineFromService();
+          if (!resExcl.ok) return resExcl;
+
+          setExclusions((prev) => {
+            if (prev.some((e) => e.value.toLowerCase() === target.sha256.toLowerCase())) {
+              return prev;
+            }
+            return [
+              {
+                id: `ex-${Date.now()}`,
+                kind: 'SHA-256',
+                value: target.sha256,
+                addedAt: formatNow(),
+              },
+              ...prev,
+            ];
+          });
+          pushSystemEvent({
+            category: 'file-access',
+            severity: 'warning',
+            title: `Восстановление и исключение SHA-256 файла ${target.fileName}`,
+            target: target.originalPath,
+            processName: 'isiSecService.exe',
+            outcome: 'Разрешено',
+            targetSection: 'quarantine',
+          });
+          notifyUser(
+            `Файл «${target.fileName}» восстановлен, а его SHA-256 добавлен в исключения.`,
+          );
+          return resExcl;
+        } finally {
+          setQuarantineBusyId((curr) => (curr === id ? null : curr));
+        }
       },
     );
   };
@@ -1026,8 +1210,10 @@ export default function App() {
     filesChecked: number,
     threatsFound: number,
     durationSec: number,
-    details?: Pick<ScanHistoryEntry, 'targetPath' | 'directoryFindings'>,
+    details?: Pick<ScanHistoryEntry, 'targetPath' | 'directoryFindings' | 'status'>,
   ) => {
+    const resolvedStatus: ScanHistoryEntry['status'] =
+      details?.status ?? (threatsFound > 0 ? 'Угрозы изолированы' : 'Завершено');
     setScanHistory((prev) => [
       {
         id: `sh-${Date.now()}`,
@@ -1036,13 +1222,15 @@ export default function App() {
         durationSec,
         filesChecked,
         threatsFound,
-        status: threatsFound > 0 ? 'Угрозы изолированы' : 'Завершено',
+        status: resolvedStatus,
         ...(details?.targetPath ? { targetPath: details.targetPath } : {}),
         ...(details?.directoryFindings ? { directoryFindings: details.directoryFindings } : {}),
       },
       ...prev,
     ]);
-    void playAlertSound(threatsFound > 0 ? 'threat' : 'scan_complete', settings);
+    if (resolvedStatus !== 'Отменено') {
+      void playAlertSound(threatsFound > 0 ? 'threat' : 'scan_complete', settings);
+    }
   };
 
   const handleSimulateRansomwareRollback = () => {
@@ -1129,6 +1317,7 @@ export default function App() {
             targetSection: 'settings',
           });
           notifyUser(`Добавлено в исключения: ${cleanValue}`);
+          void refreshRealtimeAlerts();
         }
         return res;
       },
@@ -1545,26 +1734,22 @@ export default function App() {
   };
 
   const handleRunScheduledScanNow = () => {
+    if (isDemoMode) {
+      notifyUser(
+        'Плановая проверка дисков недоступна в браузерном режиме DEMO (требуется служба Windows isiSecService).',
+      );
+      setActiveSection('scanner');
+      return;
+    }
     const stamp = formatNow();
-    const modeLabel =
-      settings.scanSchedule.scanMode === 'full'
-        ? 'Полное'
-        : settings.scanSchedule.scanMode === 'custom'
-          ? 'Выборочное'
-          : 'Быстрое';
-    const filesCount =
-      settings.scanSchedule.scanMode === 'full'
-        ? 128450
-        : settings.scanSchedule.scanMode === 'custom'
-          ? 1120
-          : 4650;
-    handleRecordScanSession(modeLabel, filesCount, 0, 12);
     setSettings((prev) => ({
       ...prev,
       scanSchedule: { ...prev.scanSchedule, lastRunAt: stamp },
     }));
+    setActiveSection('scanner');
+    setAutoTriggerQuickScan(true);
     notifyUser(
-      `Проверка по расписанию (${modeLabel.toLowerCase()}, квота ЦП ≤ ${settings.scanSchedule.cpuCapPercent}%) завершена.`,
+      `Запущено плановое сканирование (квота ЦП ≤ ${settings.scanSchedule.cpuCapPercent}%).`,
     );
   };
 
@@ -1620,9 +1805,13 @@ export default function App() {
           onQuickScanFromTray={() => {
             setIsMinimizedToTray(false);
             setActiveSection('scanner');
+            if (!isDemoMode) {
+              setAutoTriggerQuickScan(true);
+            }
           }}
           onToggleSetting={handleToggleSetting}
           onUpdateDatabases={() => void handleUpdateDatabases('manual')}
+          isDemoMode={isDemoMode}
         />
         <TamperPinModal
           open={Boolean(pendingTamperOp)}
@@ -1653,9 +1842,15 @@ export default function App() {
         onRestoreWindow={() => setTrayMenuOpen(false)}
         onToggleTrayMenu={() => setTrayMenuOpen((v) => !v)}
         onCloseTrayMenu={() => setTrayMenuOpen(false)}
-        onQuickScanFromTray={() => setActiveSection('scanner')}
+        onQuickScanFromTray={() => {
+          setActiveSection('scanner');
+          if (!isDemoMode) {
+            setAutoTriggerQuickScan(true);
+          }
+        }}
         onToggleSetting={handleToggleSetting}
         onUpdateDatabases={() => void handleUpdateDatabases('manual')}
+        isDemoMode={isDemoMode}
       />
 
       {/* Боковая панель (Desktop) */}
@@ -1671,6 +1866,7 @@ export default function App() {
           quarantineCount={quarantineItems.length}
           onMinimizeToTray={handleMinimizeToTray}
           onOpenTrayMenu={() => setTrayMenuOpen((v) => !v)}
+          isDemoMode={isDemoMode}
         />
       </div>
 
@@ -1698,6 +1894,7 @@ export default function App() {
                 setMobileMenuOpen(false);
                 setTrayMenuOpen(true);
               }}
+              isDemoMode={isDemoMode}
             />
           </div>
           <div
@@ -1710,7 +1907,7 @@ export default function App() {
 
       {/* Основной рабочий экран */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 px-6 border-b border-slate-200/90 dark:border-slate-800 bg-white/80 dark:bg-[#171A21]/90 backdrop-blur-md flex items-center justify-between gap-8 shrink-0">
+        <header className="h-16 px-6 border-b border-slate-200/90 dark:border-slate-800 bg-white/80 dark:bg-[#171A21]/90 backdrop-blur-md flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1723,6 +1920,14 @@ export default function App() {
             <h1 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50 truncate">
               {SECTION_TITLES[activeSection]}
             </h1>
+            {isDemoMode && (
+              <span
+                title="Браузерный режим предпросмотра: служба Windows isiSecService не подключена"
+                className="px-2 py-0.5 rounded border border-amber-400/80 bg-amber-100/90 dark:bg-amber-950/60 dark:border-amber-700/80 text-[11px] font-mono font-semibold text-amber-800 dark:text-amber-200 whitespace-nowrap shrink-0"
+              >
+                DEMO
+              </span>
+            )}
           </div>
 
           {isUpdatingDb ? (
@@ -1747,9 +1952,15 @@ export default function App() {
             </button>
           ) : (
             <div className="hidden md:flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              <span>Служба SYSTEM активна</span>
-              <span aria-hidden="true">·</span>
-              <span>ЦП в фоне &le; 15%</span>
+              {isDemoMode ? (
+                <span>DEMO · Браузерный предпросмотр (нет связи с isiSecService)</span>
+              ) : (
+                <>
+                  <span>Служба SYSTEM активна</span>
+                  <span aria-hidden="true">·</span>
+                  <span>ЦП в фоне &le; 15%</span>
+                </>
+              )}
             </div>
           )}
 
@@ -1764,6 +1975,18 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-6 max-w-6xl w-full mx-auto space-y-5 overflow-y-auto">
+          {isDemoMode && (
+            <div
+              role="note"
+              className="rounded-xl border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100"
+            >
+              <span>
+                <strong className="font-mono">DEMO</strong> · Приложение открыто в браузере без подключения к службе Windows{' '}
+                <code className="font-mono">isiSecService</code>. Действия с реальной файловой системой и хранилищем карантина отключены.
+              </span>
+            </div>
+          )}
+
           {notice && (
             <div className="rounded-xl bg-white dark:bg-[#1C2028] border border-[#0067C0]/40 dark:border-[#4CC2FF]/40 px-4 py-3 flex items-center justify-between gap-4 text-xs text-slate-800 dark:text-slate-100">
               <span>{notice}</span>
@@ -1778,6 +2001,67 @@ export default function App() {
             </div>
           )}
 
+          {(() => {
+            const pendingAlerts = realtimeAlerts.filter((a) => a.status === 'pending');
+            if (pendingAlerts.length === 0) return null;
+            const latest = pendingAlerts[0];
+            const isBusy = busyRealtimeAlertId === latest.id;
+            return (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-300 dark:border-red-900/70 bg-red-50/90 dark:bg-red-950/35 px-4 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3 text-xs"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold text-red-800 dark:text-red-200">
+                      Монитор реального времени обнаружил угрозу: {latest.threatName}
+                      {pendingAlerts.length > 1 ? ` (ещё ${pendingAlerts.length - 1})` : ''}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate" title={latest.path}>
+                      {latest.path}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleQuarantineRealtimeAlert(latest)}
+                    className="px-3 py-1.5 rounded-lg font-medium bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white flex items-center gap-1.5"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>{isBusy ? 'Изоляция...' : 'Поместить в карантин'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleAddExclusion('Путь', latest.path)}
+                    className="px-3 py-1.5 rounded-lg font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#1C2028] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#252B36]"
+                  >
+                    В исключения
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('realtime')}
+                    className="px-2.5 py-1.5 rounded-lg font-medium text-[#0067C0] dark:text-[#4CC2FF] hover:underline"
+                  >
+                    Подробнее
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleDismissRealtimeAlert(latest)}
+                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    aria-label="Скрыть предупреждение об угрозе"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           {activeSection === 'overview' && (
             <DashboardView
               settings={settings}
@@ -1787,7 +2071,12 @@ export default function App() {
                 if (sec !== 'quarantine') setFocusedQuarantineId(null);
                 setActiveSection(sec);
               }}
-              onStartQuickScan={() => setActiveSection('scanner')}
+              onStartQuickScan={() => {
+                setActiveSection('scanner');
+                if (!isDemoMode) {
+                  setAutoTriggerQuickScan(true);
+                }
+              }}
               onUpdateDatabases={() => void handleUpdateDatabases('manual')}
               dbVersion={dbVersion}
               lastDbUpdate={lastDbUpdate}
@@ -1813,20 +2102,43 @@ export default function App() {
               cloudOptIn={settings.cloudHashOptIn}
               exclusions={exclusions.map((e) => e.value)}
               trustedCertificates={trustedCertificates}
+              isDemoMode={isDemoMode}
               onQuarantineResult={handleQuarantineResult}
               onAddExclusion={(value) => handleAddExclusion('Путь', value)}
               onRecordScanSession={handleRecordScanSession}
+              autoTriggerQuick={autoTriggerQuickScan}
+              onConsumeAutoTrigger={() => setAutoTriggerQuickScan(false)}
             />
           )}
 
           {activeSection === 'realtime' && (
             <RealtimeShieldView
-              fsGuardEnabled={settings.realtimeFsGuard}
+              fsGuardEnabled={
+                realtimeServiceStatus === 'connected'
+                  ? realtimeWatcherEnabled
+                  : settings.realtimeFsGuard
+              }
               behavioralEnabled={settings.behavioralMonitor}
               ransomwareShieldEnabled={settings.ransomwareFolderShield}
               protectedFolders={protectedFolders}
               trustedApps={trustedApps}
               behavioralEvents={behavioralEvents}
+              isDemoMode={isDemoMode}
+              realtimeServiceStatus={realtimeServiceStatus}
+              realtimeServiceError={realtimeServiceError}
+              watchedRoots={watchedRoots}
+              realtimeAlerts={realtimeAlerts}
+              busyAlertId={busyRealtimeAlertId}
+              onQuarantineRealtimeAlert={(alert) => void handleQuarantineRealtimeAlert(alert)}
+              onDismissRealtimeAlert={(alert) => void handleDismissRealtimeAlert(alert)}
+              onExcludeRealtimeAlert={(alert) => handleAddExclusion('Путь', alert.path)}
+              onRefreshRealtimeAlerts={() => {
+                if (hasRealtimeServiceBridge()) {
+                  void syncWatchRootsViaService().finally(() => void refreshRealtimeAlerts());
+                } else {
+                  void refreshRealtimeAlerts();
+                }
+              }}
               onToggleFolder={(id) => {
                 const target = protectedFolders.find((f) => f.id === id);
                 setProtectedFolders((prev) =>
@@ -1891,6 +2203,10 @@ export default function App() {
               onRestoreAndExclude={handleRestoreAndExcludeQuarantine}
               focusedItemId={focusedQuarantineId}
               onClearFocus={() => setFocusedQuarantineId(null)}
+              serviceStatus={quarantineServiceStatus}
+              serviceError={quarantineServiceError}
+              busyItemId={quarantineBusyId}
+              onRefreshFromService={() => void refreshQuarantineFromService()}
             />
           )}
 

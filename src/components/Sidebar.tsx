@@ -25,6 +25,7 @@ interface SidebarProps {
   quarantineCount: number;
   onMinimizeToTray: () => void;
   onOpenTrayMenu: () => void;
+  isDemoMode?: boolean;
 }
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Shield }[] = [
@@ -49,31 +50,39 @@ export function Sidebar({
   quarantineCount,
   onMinimizeToTray,
   onOpenTrayMenu,
+  isDemoMode = false,
 }: SidebarProps) {
   return (
     <aside className="w-64 shrink-0 border-r border-slate-200/90 dark:border-slate-800 bg-[#F8FAFC]/90 dark:bg-[#171A21] flex flex-col justify-between select-none">
       <div>
-        <div className="px-5 py-5 flex items-center gap-3 border-b border-slate-200/80 dark:border-slate-800/80">
-          <div className="w-9 h-9 rounded-lg bg-[#0067C0] dark:bg-[#0078D4] flex items-center justify-center text-white shrink-0">
-            <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none" aria-hidden="true">
-              <path
-                d="M12 2.5L4.5 5.6V11.8C4.5 16.4 7.7 20.6 12 21.8C16.3 21.6 19.5 16.4 19.5 11.8V5.6L12 2.5Z"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M9 12.2L11.2 14.4L15.4 9.8"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+        <div className="px-5 py-5 flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-slate-800/80">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-[#0067C0] dark:bg-[#0078D4] flex items-center justify-center text-white shrink-0">
+              <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none" aria-hidden="true">
+                <path
+                  d="M12 2.5L4.5 5.6V11.8C4.5 16.4 7.7 20.6 12 21.8C16.3 21.6 19.5 16.4 19.5 11.8V5.6L12 2.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M9 12.2L11.2 14.4L15.4 9.8"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <span className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+              исиSec
+            </span>
           </div>
-          <span className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
-            исиSec
-          </span>
+          {isDemoMode && (
+            <span className="px-2 py-0.5 rounded border border-amber-400/70 bg-amber-100/80 dark:bg-amber-950/60 dark:border-amber-700/80 text-[10px] font-mono font-semibold text-amber-800 dark:text-amber-200 shrink-0">
+              DEMO
+            </span>
+          )}
         </div>
 
         <nav className="p-3 space-y-1" aria-label="Разделы защиты">

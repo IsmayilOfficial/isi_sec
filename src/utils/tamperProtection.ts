@@ -367,8 +367,20 @@ export async function authorizeProtectedOperation(
         }
         return mapped;
       }
-    } catch {
-      // Если служба Windows недоступна (dev/browser), применяем строгую in-memory проверку
+      return {
+        ok: false,
+        code: 'IPC_ERROR',
+        message: 'Системная служба исиSec не вернула ответ.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'IPC_ERROR',
+        message:
+          err instanceof Error
+            ? `Нет связи со службой исиSecService: ${err.message}`
+            : 'Служба Windows (isiSecService) недоступна.',
+      };
     }
   }
 
